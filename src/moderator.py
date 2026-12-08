@@ -47,14 +47,17 @@ class ModeratorError(RuntimeError):
     """The evaluator could not provide a usable decision."""
 
 
-def build_pi_command(system_prompt, user_prompt, *, model=None, thinking=None):
+def build_pi_command(system_prompt, user_prompt=None, *, model=None, thinking=None):
     model = os.environ.get("SALON_MODERATOR_MODEL", "openai/gpt-6.2-sol") if model is None else model
     thinking = os.environ.get("SALON_MODERATOR_THINKING", "low") if thinking is None else thinking
-    return [
+    argv = [
         os.environ.get("SALON_PI_BIN", "pi"), "--no-tools", "--no-extensions", "--no-mcp", "--no-session",
         "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve",
-        "-p", "--model", model, "--thinking", thinking, "--system-prompt", system_prompt, "--", user_prompt,
+        "-p", "--model", model, "--thinking", thinking, "--system-prompt", system_prompt,
     ]
+    if user_prompt is not None:
+        argv.extend(["--", user_prompt])
+    return argv
 
 
 def _payload(topic, turn, public_messages, meta_messages):
@@ -64,7 +67,9 @@ def _payload(topic, turn, public_messages, meta_messages):
         published_count = sum(m.get("turn_id") is not None for m in public_messages)
     return {
         "topic": {**{key: topic[key] for key in ("title", "goal", "deliverable", "premises", "phase")},
-                  **{key: config[key] for key in ("max_rounds", "max_chars", "allow_moderator_closure")},
+                  "max_rounds": config["max_rounds"],
+                  "max_chars": turn.get("max_chars", config["max_chars"]),
+                  "allow_moderator_closure": config["allow_moderator_closure"],
                   "published_count": published_count},
         "rolling_summary": {key: topic["summary_state"][key] for key in SUMMARY_FIELDS},
         "meta_messages": [{key: m[key] for key in ("seq", "author", "content")}
@@ -187,8 +192,8 @@ class Moderator:
                 raise ModeratorError("SALON_MODERATOR_CMD is empty.")
             options["input"] = user_prompt
         else:
-            argv = build_pi_command(system_prompt, user_prompt)
-            options["stdin"] = subprocess.DEVNULL
+            argv = build_pi_command(system_prompt)
+            options["input"] = user_prompt
         try:
             result = subprocess.run(argv, **options)
         except subprocess.TimeoutExpired as exc:

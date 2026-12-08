@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, unquote
 import uuid
 
 from console_ui import CONSOLE_HTML
+from orchestrator import Orchestrator
 from salon_store import SalonError, encode
 
 EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-z0-9_-]+")
@@ -25,11 +26,12 @@ def finite_number(value):
 
 
 class AdminServer(ThreadingHTTPServer):
-    def __init__(self, port, store, token):
+    def __init__(self, port, store, token, *, mcp_write_enabled=False):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", token):
             raise ValueError("Invalid persisted Admin token.")
         super().__init__(("127.0.0.1", port), AdminHandler)
         self.store = store
+        self.mcp_write_enabled = bool(mcp_write_enabled)
         self.bearer = ("Bearer " + token).encode("ascii")
         self.origins = {f"http://{host}:{self.server_port}" for host in ("127.0.0.1", "localhost")}
 
@@ -37,21 +39,34 @@ class AdminServer(ThreadingHTTPServer):
     def url(self):
         return f"http://127.0.0.1:{self.server_port}"
 
+    def snapshot_state(self, topic_id=None):
+        state = self.store.snapshot_state(topic_id)
+        state["room"]["mcp_write_enabled"] = self.mcp_write_enabled
+        return state
+
     def post_message(self, content, author="human", reply_seq=None, request_id=None, *,
                      topic_id=None, channel="public", structured=None):
         return self.store.post(author, content, reply_seq, str(uuid.uuid4()) if request_id is None else request_id,
                                topic_id=topic_id, channel=channel, structured=structured)
 
-    def capture(self, seat, turn_id, dispatch_nonce, content, structured=None):
-        return self.store.submit_draft(turn_id, dispatch_nonce, seat, content, "web_bridge", structured=structured)
+    def capture(self, seat, turn_id, dispatch_nonce, content, structured=None, manual=False):
+        if self.mcp_write_enabled and not manual:
+            raise SalonError("MCP write mode is active; DOM capture is disabled to prevent dual writers.")
+        return self.store.submit_draft(turn_id, dispatch_nonce, seat, content,
+                                       "manual_rescue" if manual else "web_bridge", structured=structured)
+
+    def start_loop(self, topic_id=None, first_seat="chatgpt", focus_instruction=None, cited_seqs=None):
+        return Orchestrator(self.store).start_loop(topic_id, first_seat=first_seat,
+                                                   focus_instruction=focus_instruction, cited_seqs=cited_seqs)
 
     def route(self, method, path):
         store = self.store
         direct = {
-            ("GET", "/api/state"): store.snapshot_state,
+            ("GET", "/api/state"): self.snapshot_state,
             ("GET", "/api/topics"): store.list_topics,
             ("POST", "/api/topics"): store.create_topic,
             ("POST", "/api/turns"): store.create_turn,
+            ("POST", "/api/loop/start"): self.start_loop,
             ("POST", "/api/messages"): self.post_message,
             ("POST", "/api/room/pause"): partial(store.pause, True),
             ("POST", "/api/room/resume"): partial(store.pause, False),
@@ -70,6 +85,7 @@ class AdminServer(ThreadingHTTPServer):
         handler = {
             ("PATCH", "topics", None): store.update_topic,
             ("POST", "topics", "activate"): store.activate_topic,
+            ("POST", "topics", "approve"): store.approve_topic_scope,
             ("GET", "turns", None): store.get_turn,
             ("POST", "turns", "publish"): store.publish_turn,
             ("POST", "turns", "cancel"): store.cancel_turn,

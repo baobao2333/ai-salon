@@ -48,10 +48,35 @@
     return [];
   }
 
+  function extractMarkdown(root) {
+    const walk = node => {
+      if (node.nodeType === 3) return node.nodeValue || "";
+      if (node.nodeType !== 1 || !visible(node)) return "";
+      const tag = node.tagName.toLowerCase();
+      if (tag === "br") return "\n";
+      if (tag === "pre") {
+        const code = node.querySelector("code");
+        const lang = (code?.className.match(/language-([a-z0-9_-]+)/i) || [])[1] || "";
+        return `\n\`\`\`${lang}\n${(code ?? node).textContent.replace(/\n$/, "")}\n\`\`\`\n`;
+      }
+      if (tag === "code" && !node.closest("pre")) return `\`${node.textContent}\``;
+      if (tag === "a" && node.getAttribute("href")) {
+        const label = node.innerText.trim();
+        const href = node.href;
+        return label && label !== href ? `[${label}](${href})` : href;
+      }
+      const inner = [...node.childNodes].map(walk).join("");
+      if (/^(p|div|li|h[1-6]|tr|blockquote)$/.test(tag)) return `${inner}\n`;
+      return inner;
+    };
+    const md = walk(root).replace(/\n{3,}/g, "\n\n").trim();
+    return md || root.innerText;
+  }
+
   function assistantText(node) {
     // Gemini can expose both a message-content wrapper and its .markdown child. Count the response once.
     const body = node.matches("model-response") ? node.querySelector("message-content") ?? node.querySelector(".markdown") : node;
-    return body && visible(body) ? body.innerText : "";
+    return body && visible(body) ? extractMarkdown(body) : "";
   }
 
   function blocker(helpers, composer) {
@@ -69,9 +94,11 @@
     const composer = first(config.composer);
     const issue = blocker(helpers, composer);
     if (issue) return { health_ok: false, health_detail: issue };
-    return helpers.validateBindingHealth({ seat, composerFound: Boolean(editable(composer)),
+    const nodes = assistantNodes(config);
+    const result = helpers.validateBindingHealth({ seat, composerFound: Boolean(editable(composer)),
       sendButtonFound: Boolean(first(config.send) || canEnter(composer, config)),
-      assistantCount: assistantNodes(config).length });
+      assistantCount: nodes.length });
+    return { ...result, assistant_count: nodes.length };
   }
 
   function writePrompt(composer, prompt) {

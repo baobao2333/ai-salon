@@ -380,6 +380,7 @@ class AdminTest(EngineFixture):
         self.assertEqual(self.request("POST", "/api/messages", malformed)[0], 400)
         self.assertEqual(self.request("GET", "/api/state?topic_id=missing")[0], 400)
         self.assertEqual(len(self.api("GET", "topics")), 1)
+        self.assertEqual(self.api("GET", "state")["room"]["mcp_write_enabled"], False)
 
     def test_full_bridge_lifecycle_and_admin_controls(self):
         binding = self.api("POST", "bridge/bind", {"seat": "chatgpt", "tab_id": 17, "bridge_version": "2.0"})
@@ -397,6 +398,7 @@ class AdminTest(EngineFixture):
         turn = self.api("POST", "turns", {"assignee": "chatgpt", "focus_instruction": "Address the point"})
         turn_id = turn["turn_id"]
         self.assertEqual(turn["status"], "queued")
+        self.assertEqual(self.api("POST", "loop/start", {"topic_id": topic_id, "first_seat": "chatgpt"})["action"], "already_running")
         dispatch = self.api("POST", "bridge/poll", {"seat": "chatgpt"})
         self.assertEqual(dispatch["kind"], "turn")
         self.assertEqual(dispatch["turn_id"], turn_id)
@@ -421,6 +423,11 @@ class AdminTest(EngineFixture):
         self.assertEqual(self.api("POST", f"messages/{replacement['seq']}/retract")["visibility"], "retracted")
         self.assertTrue(self.api("POST", "room/pause")["paused"])
         self.assertFalse(self.api("POST", "room/resume")["paused"])
+        self.api("PATCH", f"topics/{topic_id}", {"phase": "awaiting_approval", "summary_state": {"final_brief": {"summary": "OK"}}})
+        approved = self.api("POST", f"topics/{topic_id}/approve", {"note": "LGTM"})
+        self.assertEqual(approved["phase"], "closed")
+        self.assertEqual(approved["summary_state"]["approved_scope"]["note"], "LGTM")
+        self.api("PATCH", f"topics/{topic_id}", {"phase": "debate"})
         turn = self.api("POST", "turns", {"assignee": "chatgpt", "focus_instruction": "As needed", "auto_dispatch": True})
         turn_id = turn["turn_id"]
         self.assertTrue(self.api("POST", f"turns/{turn_id}/nudge")["nudge_pending"])
@@ -482,4 +489,4 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(runtime.tunnel_args(local_origin, {"SALON_PUBLIC_URL": public_url + "/", "SALON_TUNNEL_NAME": "salon"}),
                          (common + ["run", "--url", local_origin, "salon"], public_url))
         self.assertEqual(runtime.tunnel_args(local_origin, {"SALON_PUBLIC_URL": public_url, "SALON_TUNNEL_TOKEN": "fake-token"}),
-                         (common + ["run", "--token", "fake-token"], public_url))
+                         (common + ["run"], public_url))

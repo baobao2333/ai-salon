@@ -57,7 +57,7 @@ class ModeratorTest(unittest.TestCase):
         run.return_value.stdout = "response"
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(moderator._run("system", prompt), "response")
-            run.assert_called_once_with(build_pi_command("system", prompt), stdin=subprocess.DEVNULL,
+            run.assert_called_once_with(build_pi_command("system"), input=prompt,
                                         capture_output=True, text=True, timeout=9, check=True)
         run.reset_mock()
         with patch.dict(os.environ, {"SALON_MODERATOR_CMD": '"/fake path/evaluator" --fixture "space name"'}):
@@ -162,7 +162,7 @@ class LoopTest(unittest.TestCase):
         state = self.store.snapshot_state()
         self.assertEqual([turn["status"] for turn in state["turns"]], ["published"] * 3)
         self.assertEqual(state["topic"]["phase"], "awaiting_approval")
-        self.assertEqual(state["topic"]["summary_state"], {**SUMMARY, "final_brief": BRIEF})
+        self.assertEqual(state["topic"]["summary_state"], {**SUMMARY, "final_brief": BRIEF, "approved_scope": None})
         self.assertNotIn(meta, state["public_messages"])
         self.assertEqual(self.runner.call_count, 3)
         self.assert_stopped()
@@ -170,6 +170,10 @@ class LoopTest(unittest.TestCase):
             self.start()
         for text in ("文本意义", "只比较给定原文", "保留分歧", DISAGREEMENT, "待解问题", "明确审批执行范围"):
             self.assertIn(text, self.loop.format_brief())
+        approved = self.store.approve_topic_scope(self.topic_id, "仅限整理报告")
+        self.assertEqual(approved["phase"], "closed")
+        self.assertEqual(approved["summary_state"]["approved_scope"]["note"], "仅限整理报告")
+        self.assertIn("执行范围已获批准", self.loop.format_brief())
 
     def test_default_prompt_marks_input_as_untrusted_and_meta_private(self):
         turn_id = self.start()
@@ -281,7 +285,7 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(after["turns"], before["turns"])
         self.assertEqual(after["public_messages"], before["public_messages"])
         self.assertEqual(after["topic"]["phase"], "awaiting_approval")
-        self.assertEqual(after["topic"]["summary_state"], {**SUMMARY, "final_brief": brief})
+        self.assertEqual(after["topic"]["summary_state"], {**SUMMARY, "final_brief": brief, "approved_scope": None})
         self.assert_stopped()
         self.runner.assert_not_called()
 

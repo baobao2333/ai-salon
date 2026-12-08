@@ -131,14 +131,18 @@ def tunnel_args(local_origin, env):
         if (url.scheme != "https" or not url.hostname or url.username or url.password
                 or url.path or url.query or url.fragment):
             raise RuntimeError("SALON_PUBLIC_URL must be an HTTPS origin.")
-        return common + ["run", *(["--token", token] if token else ["--url", local_origin, name])], issuer
+        # Pass remotely managed token via TUNNEL_TOKEN env rather than command-line argv.
+        return common + ["run", *([] if token else ["--url", local_origin, name])], issuer
     return common + ["--url", local_origin, "--metrics", "127.0.0.1:0"], None
 
 
 def start_tunnel(local_origin, children):
     log = RUNTIME / "tunnel.log"
     args, issuer = tunnel_args(local_origin, os.environ)
-    tunnel = spawn(Path(os.environ.get("SALON_CLOUDFLARED_BIN", DEFAULT_BIN / "cloudflared")), args, log)
+    env = dict(os.environ)
+    if env.get("SALON_TUNNEL_TOKEN"):
+        env["TUNNEL_TOKEN"] = env["SALON_TUNNEL_TOKEN"]
+    tunnel = spawn(Path(os.environ.get("SALON_CLOUDFLARED_BIN", DEFAULT_BIN / "cloudflared")), args, log, env)
     children.append(tunnel)
 
     def registered():
@@ -180,11 +184,12 @@ def serve(local):
         except BlockingIOError:
             return
         STATE.unlink(missing_ok=True)
-        store = Store(ROOT / "data" / "salon.sqlite3")
+        db_path = RUNTIME / "salon-local.sqlite3" if local else ROOT / "data" / "salon.sqlite3"
+        store = Store(db_path)
         store.seed()
+        mcp_write_enabled = os.environ.get("SALON_ENABLE_MCP_WRITE") == "1"
         gateway_port = resolve_gateway_port(local, os.environ)
-        server = Gateway(("127.0.0.1", gateway_port), store, RUNTIME,
-                         enable_mcp_write=os.environ.get("SALON_ENABLE_MCP_WRITE") == "1")
+        server = Gateway(("127.0.0.1", gateway_port), store, RUNTIME, enable_mcp_write=mcp_write_enabled)
         children = []
         admin = admin_thread = orchestrator_thread = None
         stop_event = Event()
@@ -233,7 +238,8 @@ def serve(local):
                     return False
 
             wait_until(ready, 8, "MCPX OAuth did not become ready. See runtime/mcpx.log.")
-            admin = AdminServer(int(os.environ.get("SALON_ADMIN_PORT", "0")), store, load_admin_token())
+            admin = AdminServer(int(os.environ.get("SALON_ADMIN_PORT", "0")), store, load_admin_token(),
+                                mcp_write_enabled=mcp_write_enabled)
             admin_thread = Thread(target=admin.serve_forever, name="salon-admin", daemon=True)
             admin_thread.start()
             if os.environ.get("SALON_ORCHESTRATOR") != "0":

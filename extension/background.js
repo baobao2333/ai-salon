@@ -21,7 +21,7 @@ class BridgeError extends Error {
 async function initialize() {
   await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
   config = await chrome.storage.local.get({ adminUrl: "", adminToken: "",
-    seatPrefixes: { chatgpt: "", gemini: "" }, bindings: {}, lastStatus: {}, inflight: {} });
+    seatPrefixes: { chatgpt: "", gemini: "" }, bindings: {}, lastStatus: {}, inflight: {}, topicConversations: {} });
   await syncClock();
 }
 
@@ -104,13 +104,19 @@ async function reportIssue(seat, reason, turnId) {
   await api("bridge/report-issue", { seat, turn_id: turnId, reason });
 }
 
-async function finishDispatch(seat, { dispatch, outcome }) {
+async function finishDispatch(seat, { dispatch, outcome }, mcpWriteEnabled = false) {
   const { turn_id, dispatch_nonce } = dispatch;
   const turn = await api(`turns/${encodeURIComponent(turn_id)}`);
   // The operator may have cancelled the turn or manually captured a draft in the meantime.
   if (!waiting.has(turn.status)) return;
   if (outcome.error || !outcome.response.ok) {
+    if (mcpWriteEnabled && turn.status === "read_acked") return;
     await reportIssue(seat, outcome.error || outcome.response.issue, turn_id);
+    return;
+  }
+  if (mcpWriteEnabled) {
+    await setStatus(seat, { health_ok: true, health_detail: "MCP 写入模式已开启，等待模型调用提交工具" });
+    await updateBadge();
     return;
   }
   try {
@@ -118,7 +124,19 @@ async function finishDispatch(seat, { dispatch, outcome }) {
   } catch (error) {
     if (!(error instanceof BridgeError) || error.status !== 400) throw error;
     const current = await api(`turns/${encodeURIComponent(turn_id)}`);
-    if (waiting.has(current.status)) await reportIssue(seat, `草稿未通过校验：${error.message}`, turn_id);
+    if (waiting.has(current.status)) {
+      if (/read_at missing|verification tag/i.test(error.message)) {
+        const nudged = await api(`turns/${encodeURIComponent(turn_id)}/nudge`, {});
+        if (nudged.status === "needs_human") {
+          await reportIssue(seat, `自动催促后仍未通过校验：${error.message}`, turn_id);
+        } else {
+          await setStatus(seat, { health_ok: true, health_detail: "模型未读包或漏写回合标签，已触发一次自动催促" });
+          await updateBadge();
+        }
+        return;
+      }
+      await reportIssue(seat, `草稿未通过校验：${error.message}`, turn_id);
+    }
     return;
   }
   await setStatus(seat, { health_ok: true, health_detail: "已收到网页草稿，等待发布" });
@@ -129,7 +147,7 @@ async function pollSeat(seat, state) {
   const binding = config.bindings[seat];
   const run = active.get(seat);
   if (run?.outcome) {
-    await finishDispatch(seat, run);
+    await finishDispatch(seat, run, Boolean(state.room.mcp_write_enabled));
     await setInflight(seat);
     active.delete(seat);
     return;
@@ -170,7 +188,11 @@ async function pollSeat(seat, state) {
     return;
   }
   if (run && pinned.pathname !== current.pathname) {
-    await persist({ bindings: { ...config.bindings, [seat]: { ...binding, tabUrl: tab.url } } });
+    const convKey = `${seat}:${current.origin}${current.pathname.replace(/\/$/, "")}`;
+    await persist({
+      bindings: { ...config.bindings, [seat]: { ...binding, tabUrl: tab.url } },
+      topicConversations: { ...config.topicConversations, [convKey]: binding.topicId },
+    });
   }
   if (!sameTopic) return;
   const registered = state.seat_bindings.find(item => item.seat === seat);
@@ -184,7 +206,7 @@ async function pollSeat(seat, state) {
   let health = config.lastStatus[seat];
   if (Date.now() - (heartbeatAt.get(seat) ?? 0) >= 15000) {
     health = await checkHealth(binding.tabId, seat);
-    await api("bridge/heartbeat", { seat, ...health });
+    await api("bridge/heartbeat", { seat, health_ok: health.health_ok, health_detail: health.health_detail });
     heartbeatAt.set(seat, Date.now());
     if (!health.health_ok && !run) {
       await reportIssue(seat, health.health_detail, turn?.turn_id);
@@ -198,7 +220,8 @@ async function pollSeat(seat, state) {
     await updateBadge();
   }
   if (!health.health_ok || state.room.paused || !turn) return;
-  if (run ? run.outcome || !turn.nudge_pending || turn.turn_id !== run.dispatch.turn_id : turn.status !== "queued") return;
+  if (run ? run.outcome || !turn.nudge_pending || turn.turn_id !== run.dispatch.turn_id
+      : turn.status !== "queued" && !turn.nudge_pending) return;
 
   if (!run) await setInflight(seat, turn.turn_id);
   const dispatch = await api("bridge/poll", { seat });
@@ -207,7 +230,8 @@ async function pollSeat(seat, state) {
     return;
   }
   // Poll is scoped only by seat on the server. Never forward a claim from another topic or run.
-  if (dispatch.turn_id !== turn.turn_id || dispatch.kind !== (run ? "nudge" : "turn")) {
+  const expectedKind = run ? "nudge" : (turn.status === "queued" ? "turn" : "nudge");
+  if (dispatch.turn_id !== turn.turn_id || dispatch.kind !== expectedKind) {
     await reportIssue(seat, "领取的派发不匹配当前回合，请核对后重试", dispatch.turn_id);
     if (!run) await setInflight(seat);
     return;
@@ -283,10 +307,29 @@ async function bind(seat) {
   if (!tab || detectSeatFromUrl(tab.url) !== seat) throw new BridgeError("当前标签页与所选席位不匹配");
   if (tab.status === "loading" || tab.pendingUrl) throw new BridgeError("请等待当前网页加载完成后再绑定");
   const health = await checkHealth(tab.id, seat);
-  const { topic } = await api("state");
+  const state = await api("state");
+  const { topic } = state;
+  const parsedUrl = new URL(tab.url);
+  const convPath = parsedUrl.pathname.replace(/\/$/, "");
+  const isSpecificThread = seat === "chatgpt" ? /^\/c\/[^/]+$/.test(convPath) : /^\/app\/[^/]+$/.test(convPath);
+  const convKey = `${seat}:${parsedUrl.origin}${convPath}`;
+  if (isSpecificThread && config.topicConversations?.[convKey] && config.topicConversations[convKey] !== topic.topic_id) {
+    throw new BridgeError("该聊天线程已绑定过其他话题，请新开一个空白聊天页再绑定");
+  }
+  if (state.turns.length === 0 && health.assistant_count > 0) {
+    throw new BridgeError("新话题要求绑定空白新聊天，当前页面已有历史回复，请先新开聊天");
+  }
+  if (typeof chrome.tabs.update === "function") {
+    try { await chrome.tabs.update(tab.id, { pinned: true }); } catch { /* ignore pin failures in restricted windows */ }
+  }
   await api("bridge/bind", { seat, topic_id: topic.topic_id, tab_id: tab.id, tab_url: tab.url,
-    bridge_version: version, ...health });
-  await persist({ bindings: { ...config.bindings, [seat]: { tabId: tab.id, tabUrl: tab.url, topicId: topic.topic_id } } });
+    bridge_version: version, health_ok: health.health_ok, health_detail: health.health_detail });
+  const topicConversations = isSpecificThread
+    ? { ...config.topicConversations, [convKey]: topic.topic_id } : config.topicConversations;
+  await persist({
+    bindings: { ...config.bindings, [seat]: { tabId: tab.id, tabUrl: tab.url, topicId: topic.topic_id } },
+    topicConversations,
+  });
   await setStatus(seat, health.health_ok ? health : { ...health, issue: health.health_detail });
   await updateBadge();
   heartbeatAt.delete(seat);
@@ -335,7 +378,7 @@ async function saveConfig(message) {
     heartbeatAt.clear();
   }
   await persist({ adminUrl, adminToken, seatPrefixes,
-    ...(endpointChanged ? { bindings: {}, lastStatus: {}, inflight: {} } : {}) });
+    ...(endpointChanged ? { bindings: {}, lastStatus: {}, inflight: {}, topicConversations: {} } : {}) });
   await syncClock();
   await updateBadge();
 }

@@ -111,7 +111,14 @@ dialog{width:min(32rem,calc(100% - 24px));border:1px solid var(--line);border-ra
       <aside class="stack">
         <section class="card stack" aria-labelledby="summary-title">
           <h2 id="summary-title">滚动摘要与收敛简报</h2>
-          <p class="alert warn" id="approval" hidden>等待你确认执行范围</p>
+          <div id="approval" class="stack" hidden>
+            <p class="alert warn">等待你确认执行范围</p>
+            <form id="approve-form" class="stack">
+              <label>批准备注（可选，例如限定修改哪些文件）<input id="approve-note" placeholder="留空表示按最终简报范围执行"></label>
+              <div><button class="primary" id="approve-scope">批准当前执行范围</button></div>
+            </form>
+          </div>
+          <p class="alert" id="approved-banner" hidden></p>
           <div><h3>已达成共识</h3><ul id="consensus"></ul></div>
           <div class="disagreements"><h3>保留的分歧</h3><ul id="disagreements"></ul></div>
           <div><h3>待解决问题</h3><ul id="open-questions"></ul></div>
@@ -167,6 +174,7 @@ let charterDirty = false;
 let shownTurn;
 let channel = 'public';
 let drafts = { public: '', meta: '' };
+let draftReqIds = { public: null, meta: null };
 let replacement;
 
 class ConsoleError extends Error {}
@@ -318,7 +326,8 @@ function render() {
     editorTopic = topic.topic_id;
     charterDirty = false;
     drafts = { public: '', meta: '' };
-    $('start-first').checked = false;
+    draftReqIds = { public: null, meta: null };
+    $('start-first').checked = true;
     $('replacement').close();
     setChannel('public');
   }
@@ -342,12 +351,16 @@ function render() {
   if ($('start-first').disabled) $('start-first').checked = false;
   renderFeed('public', public_messages, topic.topic_id);
   renderFeed('meta', meta_messages, topic.topic_id);
-  const { consensus, disagreements, open_questions, final_brief } = topic.summary_state;
+  const { consensus, disagreements, open_questions, final_brief, approved_scope } = topic.summary_state;
   for (const [id, items] of [['consensus', consensus], ['disagreements', disagreements], ['open-questions', open_questions]]) {
     $(id).replaceChildren(...(items?.length ? items.map(item => element('li', asText(item), 'text')) : [element('li', '暂无记录', 'quiet')]));
   }
   $('brief').textContent = final_brief == null ? '尚无收敛简报。' : asText(final_brief);
-  $('approval').hidden = topic.phase !== 'awaiting_approval';
+  $('approval').hidden = topic.phase !== 'awaiting_approval' || final_brief == null;
+  $('approved-banner').hidden = !approved_scope;
+  if (approved_scope) {
+    $('approved-banner').textContent = `执行范围已获批准（${time(approved_scope.approved_at)}）：${approved_scope.note || '按最终简报范围执行'}`;
+  }
 }
 
 const currentTurn = () => snapshot.turns.find(turn => turn.turn_id === value('turns'));
@@ -460,23 +473,23 @@ form('charter', () => void act(async send => {
 }, '已保存前提与阶段'));
 const turnRequest = topicId => ({ topic_id: topicId, assignee: value('assignee'), focus_instruction: value('focus') });
 click('enter-debate', () => {
-  const first = $('start-first').checked;
-  if (first && !$('dispatch').reportValidity()) return;
   void act(async send => {
     const topicId = snapshot.topic.topic_id;
-    const turn = turnRequest(topicId);
-    await send('PATCH', `topics/${pathId(topicId)}`, { premises: premises('premises'), phase: 'debate', auto_config: { auto_loop: true } });
+    const focus = value('focus').trim();
+    await send('PATCH', `topics/${pathId(topicId)}`, { premises: premises('premises') });
     charterDirty = false;
-    if (first) {
-      try {
-        await send('POST', 'turns', turn);
-      } catch (error) {
-        if (!(error instanceof ConsoleError)) throw error;
-        throw new ConsoleError(`前提已锁定，但首轮未排队：${error.message}`);
-      }
-    }
-  }, first ? '已锁定前提并排队第 1 回合' : '已锁定前提，进入交锋');
+    await send('POST', 'loop/start', {
+      topic_id: topicId,
+      first_seat: value('assignee'),
+      ...(focus ? { focus_instruction: focus } : {}),
+    });
+  }, '已锁定前提并启动自动流转');
 });
+form('approve-form', () => void act(async send => {
+  const topicId = snapshot.topic.topic_id;
+  await send('POST', `topics/${pathId(topicId)}/approve`, { note: value('approve-note').trim() });
+  $('approve-form').reset();
+}, '已记录执行范围审批，可交由指挥官落地执行'));
 form('dispatch', () => void act(send => send('POST', 'turns', turnRequest(snapshot.topic.topic_id)), '已排队，等待网页桥接派发'));
 $('turns').addEventListener('change', renderTurn);
 for (const [id, done] of [['nudge', '已提交催促请求'], ['publish', '已发布草稿到公共讨论'], ['cancel', '已取消回合']]) {
@@ -484,7 +497,7 @@ for (const [id, done] of [['nudge', '已提交催促请求'], ['publish', '已�
 }
 form('rescue', () => void act(async send => {
   const { assignee, turn_id, dispatch_nonce } = currentTurn();
-  await send('POST', 'bridge/capture', { seat: assignee, turn_id, dispatch_nonce, content: value('rescue-content') });
+  await send('POST', 'bridge/capture', { seat: assignee, turn_id, dispatch_nonce, content: value('rescue-content'), manual: true });
   $('rescue').reset();
 }, '已补录草稿，等待发布'));
 for (const name of ['public', 'meta']) {
@@ -497,14 +510,20 @@ for (const name of ['public', 'meta']) {
     $(`${next}-tab`).focus();
   });
 }
-$('message').addEventListener('input', () => { drafts[channel] = value('message'); });
+$('message').addEventListener('input', () => {
+  drafts[channel] = value('message');
+  draftReqIds[channel] = null;
+});
 form('composer', () => {
   const target = channel;
   void act(async send => {
     const content = value('message');
-    await send('POST', 'messages', { topic_id: snapshot.topic.topic_id, channel: target, content });
+    draftReqIds[target] ??= `ui-${crypto.randomUUID()}`;
+    const request_id = draftReqIds[target];
+    await send('POST', 'messages', { topic_id: snapshot.topic.topic_id, channel: target, content, request_id });
     if (drafts[target] === content) {
       drafts[target] = '';
+      draftReqIds[target] = null;
       if (target === channel) $('message').value = '';
     }
   }, target === 'public' ? '已发送到公共讨论' : '已发送给指挥官（Meta）');

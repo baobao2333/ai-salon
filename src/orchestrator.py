@@ -184,25 +184,29 @@ class Orchestrator:
         config = topic["auto_config"]
         if decision == "publish_and_converge" and not config["allow_moderator_closure"]:
             return self._needs_human(turn, "Moderator proposed closure, but this topic requires a human to close it.")
-        message = self.store.publish_turn(turn_id)["message"]
-        seq = message["seq"]
         summary = result["rolling_summary"]
         if decision == "publish_and_converge":
-            return self._converge(topic, seq, summary, result["final_brief"], "converged")
+            brief = result["final_brief"]
+            committed = self.store.commit_moderator_decision(
+                turn_id, summary_state={**summary, "final_brief": brief}, phase="awaiting_approval", auto_loop=False)
+            return {"action": "converged", "published_seq": committed["message"]["seq"], "final_brief": brief}
         count = published_count + 1
         if count >= config["max_rounds"]:
-            return self._converge_at_cap(topic, seq, summary, active_public + [message])
+            brief = synthesize_cap_brief(topic, summary, active_public + [{"seq": 0}], "已达轮次上限；保留共识与分歧。")
+            committed = self.store.commit_moderator_decision(
+                turn_id, summary_state={**summary, "final_brief": brief}, phase="awaiting_approval", auto_loop=False)
+            return {"action": "converged_max_rounds", "published_seq": committed["message"]["seq"], "final_brief": brief}
 
         phase = "converge" if count >= max(2, config["max_rounds"] - 1) else "debate"
-        self.store.update_topic(topic["topic_id"], summary_state={**summary, "final_brief": None}, phase=phase)
         next_turn = result["next_turn"]
-        assignee = next_turn["assignee"]
-        cited = [s for s in next_turn["cited_seqs"] if s in valid_seqs or s == seq]
-        # A seat's own published turns are omitted from its unread delta.
-        if assignee == turn["assignee"] and seq not in cited:
-            cited.append(seq)
-        nxt = self.store.create_turn(assignee, next_turn["focus_instruction"], topic_id=topic["topic_id"], cited_seqs=cited)
-        return {"action": "advanced", "published_seq": seq, "next_turn_id": nxt["turn_id"], "next_assignee": assignee}
+        cited = [s for s in next_turn["cited_seqs"] if s in valid_seqs]
+        committed = self.store.commit_moderator_decision(
+            turn_id, summary_state={**summary, "final_brief": None}, phase=phase,
+            next_turn={"assignee": next_turn["assignee"], "focus_instruction": next_turn["focus_instruction"],
+                       "cited_seqs": cited})
+        nxt = committed["next_turn"]
+        return {"action": "advanced", "published_seq": committed["message"]["seq"],
+                "next_turn_id": nxt["turn_id"], "next_assignee": nxt["assignee"]}
 
     def _converge_if_capped(self, state):
         topic = state["topic"]
@@ -231,7 +235,10 @@ class Orchestrator:
             lines.extend(["", "最终简报", brief["summary"]])
             for key, label in BRIEF_LABELS:
                 _append_list(lines, label, brief[key])
-        lines.extend(["", "执行任务前，必须由人明确审批执行范围。"])
+        if approved := summary.get("approved_scope"):
+            lines.extend(["", f"执行范围已获批准（{approved['approved_at']}）：{approved.get('note') or '按最终简报范围执行'}"])
+        else:
+            lines.extend(["", "执行任务前，必须由人明确审批执行范围。"])
         return "\n".join(lines)
 
 
