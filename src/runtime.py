@@ -143,6 +143,15 @@ def start_tunnel(local_origin, children):
     return wait_until(registered, 42, "Tunnel did not register. See runtime/tunnel.log.")
 
 
+def spawn_mcpx():
+    env = {key: val for key, val in os.environ.items()
+           if not key.startswith("MCPX_") and key != "SALON_TUNNEL_TOKEN"}
+    # spawn runs in ROOT. Keep the observer Unix socket address short even in deep checkouts.
+    env["MCPX_HOME"] = str(CONFIG.parent.relative_to(ROOT))
+    return spawn(Path(os.environ.get("SALON_MCPX_BIN", DEFAULT_BIN / "mcpx")),
+                 ["-log-level", "warn"], RUNTIME / "mcpx.log", env)
+
+
 def serve(local):
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
     with (RUNTIME / "service.lock").open("w") as lock:
@@ -191,11 +200,7 @@ def serve(local):
                 "workspaces": [], "terminal": {"enabled": False}, "file_watch": {"enabled": False},
                 "discovery": {"mcp": {"enabled": False}, "skills": {"enabled": False}},
             })
-            env = {key: val for key, val in os.environ.items()
-                   if not key.startswith("MCPX_") and key != "SALON_TUNNEL_TOKEN"}
-            env["MCPX_HOME"] = str(CONFIG.parent)
-            mcpx = spawn(Path(os.environ.get("SALON_MCPX_BIN", DEFAULT_BIN / "mcpx")),
-                         ["-log-level", "warn"], RUNTIME / "mcpx.log", env)
+            mcpx = spawn_mcpx()
             children.append(mcpx)
             server.configure(issuer, upstream_port, audit)
 

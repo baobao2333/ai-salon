@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime
 import http.client
 import json
+import os
 from pathlib import Path
 import sqlite3
 import stat
@@ -427,6 +428,15 @@ class AdminTest(EngineFixture):
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_mcpx_home_is_relative_to_checkout_for_short_socket_address(self):
+        root = Path("/checkout") / ("deep-" * 24)
+        work = root / "runtime"
+        with patch.multiple(runtime, ROOT=root, RUNTIME=work, CONFIG=work / "mcpx" / "config.yaml"), \
+                patch.dict(os.environ, {"MCPX_HOME": "/other/home", "SALON_TUNNEL_TOKEN": "fake"}, clear=True), \
+                patch.object(runtime, "spawn") as spawn:
+            runtime.spawn_mcpx()
+        self.assertEqual(spawn.call_args.args[3], {"MCPX_HOME": "runtime/mcpx"})
+
     def test_secret_files_are_private_and_reused(self):
         with tempfile.TemporaryDirectory() as directory:
             oauth, admin = (Path(directory) / name for name in ("secrets.json", "admin-token"))
