@@ -493,3 +493,8 @@ class RuntimeTest(unittest.TestCase):
                          (common + ["run", "--url", local_origin, "salon"], public_url))
         self.assertEqual(runtime.tunnel_args(local_origin, {"SALON_PUBLIC_URL": public_url, "SALON_TUNNEL_TOKEN": "fake-token"}),
                          (common + ["run"], public_url))
+        self.assertEqual(runtime.tunnel_args(local_origin, {"SALON_PUBLIC_URL": public_url + "/", "SALON_EXTERNAL_TUNNEL": "1"}),
+                         (None, public_url))
+        self.assertEqual(runtime.resolve_gateway_port(False, {"SALON_PUBLIC_URL": public_url, "SALON_EXTERNAL_TUNNEL": "1"}), 8787)
+        with self.assertRaisesRegex(RuntimeError, "SALON_PUBLIC_URL"):
+            runtime.tunnel_args(local_origin, {"SALON_EXTERNAL_TUNNEL": "1"})

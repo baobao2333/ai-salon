@@ -28,6 +28,7 @@ STATE = RUNTIME / "status.json"
 CONFIG = RUNTIME / "mcpx" / "config.yaml"
 OAUTH_SECRETS = CONFIG.with_name("secrets.json")
 ADMIN_TOKEN = RUNTIME / "admin-token"
+TUNNEL_CONFIG = RUNTIME / "tunnel.json"
 AUDIT = RUNTIME / "audit.jsonl"
 DEFAULT_BIN = Path.home() / "Library/Application Support/ArrowMcpxSource/bin"
 TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
@@ -112,37 +113,66 @@ def ensure_running(child, name):
         raise RuntimeError(f"{name} exited with status {child.returncode}. See runtime logs.")
 
 
+def validate_public_url(public_url):
+    issuer = (public_url or "").strip().rstrip("/")
+    url = urlsplit(issuer)
+    if (url.scheme != "https" or not url.hostname or url.username or url.password
+            or url.path or url.query or url.fragment):
+        raise RuntimeError("SALON_PUBLIC_URL must be an HTTPS origin.")
+    return issuer
+
+
+def load_tunnel_config():
+    if not TUNNEL_CONFIG.exists():
+        return {}
+    return json.loads(TUNNEL_CONFIG.read_text(encoding="utf-8"))
+
+
+def effective_env(env):
+    merged = dict(env)
+    saved = load_tunnel_config()
+    if saved.get("external_tunnel") and "SALON_EXTERNAL_TUNNEL" not in merged:
+        merged["SALON_EXTERNAL_TUNNEL"] = "1"
+    for key, env_key in (("public_url", "SALON_PUBLIC_URL"), ("gateway_port", "SALON_GATEWAY_PORT"),
+                         ("admin_port", "SALON_ADMIN_PORT")):
+        if saved.get(key) is not None and env_key not in merged:
+            merged[env_key] = str(saved[key])
+    return merged
+
+
 def resolve_gateway_port(local, env):
-    # Remotely managed tunnels need a fixed origin port in their ingress configuration.
+    # Remotely managed or external tunnels (e.g. Tailscale Funnel) need a fixed origin port.
+    external = not local and env.get("SALON_EXTERNAL_TUNNEL") == "1"
     token_tunnel = not local and env.get("SALON_PUBLIC_URL") and env.get("SALON_TUNNEL_TOKEN")
-    port = int(env.get("SALON_GATEWAY_PORT", "8787" if token_tunnel else "0"))
-    if token_tunnel and not 1 <= port <= 65535:
-        raise RuntimeError("SALON_GATEWAY_PORT must be between 1 and 65535 in token tunnel mode.")
+    fixed = external or bool(token_tunnel)
+    port = int(env.get("SALON_GATEWAY_PORT", "8787" if fixed else "0"))
+    if fixed and not 1 <= port <= 65535:
+        raise RuntimeError("SALON_GATEWAY_PORT must be between 1 and 65535 in fixed tunnel mode.")
     return port
 
 
 def tunnel_args(local_origin, env):
     public_url = env.get("SALON_PUBLIC_URL")
+    if env.get("SALON_EXTERNAL_TUNNEL") == "1":
+        return None, validate_public_url(public_url)
     token, name = env.get("SALON_TUNNEL_TOKEN"), env.get("SALON_TUNNEL_NAME")
     common = ["tunnel", "--no-autoupdate", "--protocol", "http2"]
     if public_url and (token or name):
-        issuer = public_url.rstrip("/")
-        url = urlsplit(issuer)
-        if (url.scheme != "https" or not url.hostname or url.username or url.password
-                or url.path or url.query or url.fragment):
-            raise RuntimeError("SALON_PUBLIC_URL must be an HTTPS origin.")
+        issuer = validate_public_url(public_url)
         # Pass remotely managed token via TUNNEL_TOKEN env rather than command-line argv.
         return common + ["run", *([] if token else ["--url", local_origin, name])], issuer
     return common + ["--url", local_origin, "--metrics", "127.0.0.1:0"], None
 
 
-def start_tunnel(local_origin, children):
+def start_tunnel(local_origin, children, env=None):
+    env = dict(os.environ if env is None else env)
+    args, issuer = tunnel_args(local_origin, env)
+    if args is None:
+        return issuer
     log = RUNTIME / "tunnel.log"
-    args, issuer = tunnel_args(local_origin, os.environ)
-    env = dict(os.environ)
     if env.get("SALON_TUNNEL_TOKEN"):
         env["TUNNEL_TOKEN"] = env["SALON_TUNNEL_TOKEN"]
-    tunnel = spawn(Path(os.environ.get("SALON_CLOUDFLARED_BIN", DEFAULT_BIN / "cloudflared")), args, log, env)
+    tunnel = spawn(Path(env.get("SALON_CLOUDFLARED_BIN", DEFAULT_BIN / "cloudflared")), args, log, env)
     children.append(tunnel)
 
     def registered():
@@ -187,8 +217,12 @@ def serve(local):
         db_path = RUNTIME / "salon-local.sqlite3" if local else ROOT / "data" / "salon.sqlite3"
         store = Store(db_path)
         store.seed()
-        mcp_write_enabled = os.environ.get("SALON_ENABLE_MCP_WRITE") == "1"
-        gateway_port = resolve_gateway_port(local, os.environ)
+        env = effective_env(os.environ)
+        mcp_write_enabled = env.get("SALON_ENABLE_MCP_WRITE") == "1"
+        gateway_port = resolve_gateway_port(local, env)
+        admin_port = int(env.get("SALON_ADMIN_PORT", "0"))
+        if admin_port and gateway_port and admin_port == gateway_port:
+            raise RuntimeError("SALON_ADMIN_PORT must differ from SALON_GATEWAY_PORT.")
         server = Gateway(("127.0.0.1", gateway_port), store, RUNTIME, enable_mcp_write=mcp_write_enabled)
         children = []
         admin = admin_thread = orchestrator_thread = None
@@ -203,7 +237,7 @@ def serve(local):
             gateway_port = server.server_port
             issuer = f"http://127.0.0.1:{gateway_port}"
             if not local:
-                issuer = start_tunnel(issuer, children)
+                issuer = start_tunnel(issuer, children, env)
 
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
@@ -238,7 +272,7 @@ def serve(local):
                     return False
 
             wait_until(ready, 8, "MCPX OAuth did not become ready. See runtime/mcpx.log.")
-            admin = AdminServer(int(os.environ.get("SALON_ADMIN_PORT", "0")), store, load_admin_token(),
+            admin = AdminServer(admin_port, store, load_admin_token(),
                                 mcp_write_enabled=mcp_write_enabled)
             admin_thread = Thread(target=admin.serve_forever, name="salon-admin", daemon=True)
             admin_thread.start()
@@ -288,8 +322,13 @@ def interrupt(_signum, _frame):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="AI Salon service control")
-    parser.add_argument("action", choices=["start", "supervise", "stop", "status", "audit", "access-code", "admin-token"])
+    parser.add_argument("action", choices=["start", "supervise", "stop", "status", "audit",
+                                           "access-code", "admin-token", "config-tunnel"])
     parser.add_argument("--local", action="store_true", help="Use loopback only, without Cloudflare")
+    parser.add_argument("--public-url", help="Fixed HTTPS origin for external tunnel (e.g. Tailscale Funnel)")
+    parser.add_argument("--gateway-port", type=int, default=8787, help="Local gateway port for fixed tunnel (default 8787)")
+    parser.add_argument("--admin-port", type=int, default=49832, help="Local admin console port (default 49832)")
+    parser.add_argument("--clear", action="store_true", help="Remove saved external tunnel configuration")
     args = parser.parse_args()
     try:
         active = status()
@@ -329,6 +368,26 @@ def main():
         elif args.action == "audit":
             if AUDIT.is_file():
                 print(AUDIT.read_text(encoding="utf-8"), end="")
+        elif args.action == "config-tunnel":
+            RUNTIME.mkdir(mode=0o700, exist_ok=True)
+            if args.clear:
+                TUNNEL_CONFIG.unlink(missing_ok=True)
+                print("已清除固定隧道配置，恢复默认临时隧道。")
+                return
+            if not args.public_url:
+                saved = load_tunnel_config()
+                print(json.dumps(saved, indent=2) if saved else "当前未配置固定外部隧道（使用默认临时隧道）。")
+                return
+            issuer = validate_public_url(args.public_url)
+            if not 1 <= args.gateway_port <= 65535 or not 1 <= args.admin_port <= 65535:
+                raise RuntimeError("Ports must be between 1 and 65535.")
+            if args.gateway_port == args.admin_port:
+                raise RuntimeError("gateway-port and admin-port must be different.")
+            cfg = {"external_tunnel": True, "public_url": issuer,
+                   "gateway_port": args.gateway_port, "admin_port": args.admin_port}
+            dump(TUNNEL_CONFIG, cfg)
+            TUNNEL_CONFIG.chmod(0o600)
+            print(json.dumps(cfg, indent=2))
         elif args.action in ("access-code", "admin-token"):
             if not active:
                 raise RuntimeError("Start AI Salon first.")

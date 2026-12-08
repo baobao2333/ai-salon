@@ -26,9 +26,11 @@ a{color:#205e48}
 ./salon access-code
 ./salon admin-token</code></pre>
 <p><code>status</code> 中的 <code>url</code> 是给两个官方 Web 连接器的 HTTPS MCP 地址，<code>admin_url</code> 是仅本机可访问的管理地址。<code>access-code</code> 只填到 MCPX OAuth 授权页；<code>admin-token</code> 只填到本机控制台和桥接扩展。不要把它们贴进对话。</p>
-<p>OAuth 授权码、签名密钥和管理令牌保存在本机，重启不会重置。默认临时隧道的地址会变；已经配置 Cloudflare Named Tunnel 时，可以固定 MCP 地址：</p>
-<pre><code>SALON_PUBLIC_URL=https://salon.example.com SALON_TUNNEL_NAME=ai-salon ./salon start</code></pre>
-<p>远程托管隧道可改用 <code>SALON_TUNNEL_TOKEN</code>，将入站源指向 <code>127.0.0.1:8787</code>（或 <code>SALON_GATEWAY_PORT</code>），不要转发管理端口。需要固定本机管理地址时，为启动命令设置 <code>SALON_ADMIN_PORT</code>。</p>
+<p>OAuth 授权码、签名密钥和管理令牌保存在本机，重启不会重置。默认临时隧道的地址会变；推荐使用免费的 <strong>Tailscale Funnel</strong> 永久固定域名（无需买域名）：安装 Tailscale 并开启 Funnel 后，运行一次下面两条命令即可永久生效：</p>
+<pre><code>/Applications/Tailscale.app/Contents/MacOS/Tailscale funnel --bg 8787
+./salon config-tunnel --public-url https://你的主机名.你的tailnet.ts.net
+./salon stop &amp;&amp; ./salon start</code></pre>
+<p>若已配置 Cloudflare Named Tunnel，也可改用 <code>SALON_PUBLIC_URL</code> + <code>SALON_TUNNEL_NAME</code> / <code>SALON_TUNNEL_TOKEN</code> 启动。切记只转发网关端口 <code>127.0.0.1:8787</code>，不要转发本机管理端口。</p>
 
 <h2>2. 接上两家官方网页，完成 M0 实测</h2>
 <ol>
