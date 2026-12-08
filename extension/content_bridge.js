@@ -7,7 +7,7 @@
       send: ['button[data-testid="send-button"]', '#composer-submit-button[aria-label="Send prompt"]',
         'button[aria-label="Send message"]', 'button[aria-label="发送消息"]', 'button[aria-label="发送"]'],
       assistant: ['[data-message-author-role="assistant"]'],
-      generating: 'button[data-testid="stop-button"], #composer-submit-button[aria-label*="Stop"], button[aria-label^="Stop generating"], button[aria-label="Stop"], button[aria-label*="停止"]',
+      generating: 'button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]',
       enter: '#prompt-textarea, textarea[data-id]',
     },
     gemini: {
@@ -38,6 +38,7 @@
   const canEnter = (node, config) => node && node.matches(config.enter);
   const composerText = node => node instanceof HTMLTextAreaElement ? node.value : node.textContent;
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const fail = issue => ({ ok: false, issue });
 
   function assistantNodes(config) {
     for (const selector of config.assistant) {
@@ -84,19 +85,8 @@
     composer.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: prompt }));
   }
 
-  function sameConversation(before, after, seat) {
-    if (before.origin !== after.origin) return false;
-    if (before.pathname === after.pathname) return true;
-    // The official sites assign a conversation URL when the first prompt is sent.
-    return seat === "chatgpt"
-      ? before.pathname === "/" && /^\/c\/[^/]+\/?$/.test(after.pathname)
-      : /^\/app\/?$/.test(before.pathname) && /^\/app\/[^/]+\/?$/.test(after.pathname);
-  }
-
-  async function dispatch(helpers, { seat, prompt, turn_tag, timeoutMs }) {
-    const config = configs[seat];
+  async function sendPrompt(helpers, config, prompt, conversation) {
     const composer = first(config.composer);
-    const fail = issue => ({ ok: false, issue });
     const gate = blocker(helpers, composer);
     if (gate) return fail(gate);
     if (!editable(composer)) return fail("未找到可用的网页输入框");
@@ -104,9 +94,7 @@
     if (findVisible(config.generating)) return fail("网页正在生成，请等待当前回复结束");
     if (composerText(composer).trim()) return fail("输入框中有未发送的内容，未覆盖");
 
-    let conversation = new URL(location.href);
     writePrompt(composer, prompt);
-    let baseline;
     for (let attempt = 0; attempt <= 12; attempt += 1) {
       const issue = blocker(helpers, composer);
       if (issue) return fail(issue);
@@ -116,19 +104,29 @@
       }
       const send = first(config.send);
       if (send && !send.disabled && send.getAttribute("aria-disabled") !== "true") {
-        baseline = assistantNodes(config);
+        const baseline = assistantNodes(config);
         send.click();
-        break;
+        return { ok: true, baseline };
       }
       if (attempt === 12 && !send && canEnter(composer, config)) {
-        baseline = assistantNodes(config);
+        const baseline = assistantNodes(config);
         composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
-        break;
+        return { ok: true, baseline };
       }
       if (attempt < 12) await delay(100);
     }
-    if (!baseline) return fail("网页发送按钮未启用，未发送触发语");
+    return fail("网页发送按钮未启用，未发送触发语");
+  }
 
+  async function dispatch(helpers, { seat, prompt, tabUrl, turn_tag, timeoutMs }, run) {
+    const config = configs[seat];
+    let conversation = new URL(location.href);
+    if (!helpers.sameConversation(new URL(tabUrl), conversation, seat)) {
+      return fail("网页已切换会话，未发送触发语");
+    }
+    const sent = await sendPrompt(helpers, config, prompt, conversation);
+    if (!sent.ok) return sent;
+    let { baseline } = sent;
     const deadline = performance.now() + timeoutMs;
     let progress = { lastText: "", stableTicks: 0 };
     while (performance.now() < deadline) {
@@ -138,19 +136,31 @@
       if (performance.now() >= deadline) break;
       const current = new URL(location.href);
       const nodes = assistantNodes(config);
-      if (!sameConversation(conversation, current, seat) || baseline.some((node, index) => nodes[index] !== node)) {
+      if (!helpers.sameConversation(conversation, current, seat) || baseline.some((node, index) => nodes[index] !== node)) {
         return fail("网页会话或历史回复已变化，未采集草稿");
       }
       conversation = current;
+      const isGenerating = Boolean(findVisible(config.generating));
+      if (run.nudge !== undefined) {
+        const prompt = run.nudge;
+        run.nudge = undefined;
+        if (!isGenerating) {
+          const nudged = await sendPrompt(helpers, config, prompt, conversation);
+          if (!nudged.ok) return nudged;
+          baseline = nudged.baseline;
+          progress = { lastText: "", stableTicks: 0 };
+          continue;
+        }
+      }
       progress = helpers.evaluateCaptureProgress({ baselineCount: baseline.length,
-        currentMessages: nodes.map(assistantText), isGenerating: Boolean(findVisible(config.generating)),
+        currentMessages: nodes.map(assistantText), isGenerating,
         lastText: progress.lastText, stableTicks: progress.stableTicks, requiredStableTicks: 3, turnTag: turn_tag });
       if (progress.state === "ready") return { ok: true, content: progress.content };
     }
     return fail("网页回复超时或未完成生成");
   }
 
-  let busy = false;
+  let active;
   async function handle(message) {
     const helpers = await core;
     const seat = helpers.detectSeatFromUrl(location.href);
@@ -159,17 +169,25 @@
       return message.type === "HEALTH_CHECK" ? { health_ok: false, health_detail: issue } : { ok: false, issue };
     }
     if (message.type === "HEALTH_CHECK") return health(helpers, seat);
-    if (busy) return { ok: false, issue: "该网页仍在处理上一条触发语" };
-    busy = true;
+    if (message.type === "NUDGE_TURN") {
+      if (active?.turnId === message.turn_id && !findVisible(configs[seat].generating)) {
+        // The capture loop alone writes the composer and advances its baseline.
+        active.nudge = message.prompt;
+      }
+      return { ok: true };
+    }
+    if (active) return fail("该网页仍在处理上一条触发语");
+    active = { turnId: message.turn_id };
     try {
-      return await dispatch(helpers, message);
+      return await dispatch(helpers, message, active);
     } finally {
-      busy = false;
+      active = undefined;
     }
   }
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || sender.tab || !["HEALTH_CHECK", "DISPATCH_TURN"].includes(message.type)) return;
+    if (sender.id !== chrome.runtime.id || sender.tab ||
+        !["HEALTH_CHECK", "DISPATCH_TURN", "NUDGE_TURN"].includes(message.type)) return;
     void handle(message).then(respond);
     return true;
   });

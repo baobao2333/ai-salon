@@ -6,6 +6,16 @@ export function detectSeatFromUrl(url) {
   return hostname === "gemini.google.com" ? "gemini" : null;
 }
 
+export function sameConversation(before, after, seat) {
+  if (before.origin !== after.origin) return false;
+  const from = before.pathname.replace(/\/$/, "");
+  const to = after.pathname.replace(/\/$/, "");
+  if (from === to) return true;
+  // The official sites assign a conversation URL when the first prompt is sent.
+  return seat === "chatgpt" ? from === "" && /^\/c\/[^/]+$/.test(to)
+    : from === "/app" && /^\/app\/[^/]+$/.test(to);
+}
+
 export function normalizeAdminUrl(raw) {
   // Match the literal origin before URL parsing can canonicalize aliases, paths or credentials.
   const match = /^http:\/\/(127\.0\.0\.1|localhost):([0-9]{1,5})\/?$/i.exec(raw.trim());

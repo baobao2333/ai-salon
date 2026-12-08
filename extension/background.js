@@ -1,4 +1,4 @@
-import { buildTriggerText, detectSeatFromUrl, normalizeAdminUrl } from "./bridge_core.js";
+import { buildTriggerText, detectSeatFromUrl, normalizeAdminUrl, sameConversation } from "./bridge_core.js";
 
 const seats = ["chatgpt", "gemini"];
 const version = chrome.runtime.getManifest().version;
@@ -21,13 +21,20 @@ class BridgeError extends Error {
 async function initialize() {
   await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
   config = await chrome.storage.local.get({ adminUrl: "", adminToken: "",
-    seatPrefixes: { chatgpt: "", gemini: "" }, bindings: {}, lastStatus: {} });
+    seatPrefixes: { chatgpt: "", gemini: "" }, bindings: {}, lastStatus: {}, inflight: {} });
   await syncClock();
 }
 
 async function persist(changes) {
   Object.assign(config, changes);
   await chrome.storage.local.set(changes);
+}
+
+async function setInflight(seat, turnId) {
+  const inflight = { ...config.inflight };
+  if (turnId === undefined) delete inflight[seat];
+  else inflight[seat] = turnId;
+  await persist({ inflight });
 }
 
 async function setStatus(seat, status) {
@@ -123,7 +130,19 @@ async function pollSeat(seat, state) {
   const run = active.get(seat);
   if (run?.outcome) {
     await finishDispatch(seat, run);
+    await setInflight(seat);
     active.delete(seat);
+    return;
+  }
+
+  const interrupted = config.inflight[seat];
+  if (!run && interrupted) {
+    // A claim can outlive the worker. Do not send its trigger again.
+    const turn = await api(`turns/${encodeURIComponent(interrupted)}`);
+    const abandoned = waiting.has(turn.status);
+    if (abandoned) await reportIssue(seat, "网页桥接后台中断，请核对网页回复并手动处理", interrupted);
+    await setInflight(seat);
+    if (abandoned) return;
   }
 
   const tab = await getTab(binding.tabId);
@@ -132,14 +151,28 @@ async function pollSeat(seat, state) {
   if (!tab || detectSeatFromUrl(tab.url) !== seat) {
     const reason = tab ? "绑定标签页已离开对应的网页" : "绑定标签页已关闭";
     // A pending tab message reports its own disconnect, even if the active topic has changed.
-    if (active.has(seat)) return;
-    await reportIssue(seat, reason, run ? undefined : turn?.turn_id);
+    if (run) return;
+    await reportIssue(seat, reason, turn?.turn_id);
     const bindings = { ...config.bindings };
     delete bindings[seat];
     await persist({ bindings });
     return;
   }
-  if (!sameTopic || tab.status === "loading" || tab.pendingUrl) return;
+  if (tab.status === "loading" || tab.pendingUrl) return;
+  const pinned = new URL(binding.tabUrl);
+  const current = new URL(tab.url);
+  if (!sameConversation(pinned, current, seat)) {
+    const issue = "绑定标签页已切换会话，请返回原会话或重新绑定";
+    if (config.lastStatus[seat]?.issue !== issue || (!run && turn)) {
+      await reportIssue(seat, issue, run ? undefined : turn?.turn_id);
+    }
+    heartbeatAt.delete(seat);
+    return;
+  }
+  if (pinned.pathname !== current.pathname) {
+    await persist({ bindings: { ...config.bindings, [seat]: { ...binding, tabUrl: tab.url } } });
+  }
+  if (!sameTopic) return;
   const registered = state.seat_bindings.find(item => item.seat === seat);
   if (registered?.tab_id !== binding.tabId || registered.topic_id !== binding.topicId) {
     const issue = "本机服务中的席位绑定已变化，请重新绑定";
@@ -157,22 +190,40 @@ async function pollSeat(seat, state) {
       await reportIssue(seat, health.health_detail, turn?.turn_id);
       return;
     }
-    await setStatus(seat, { ...health, issue: config.lastStatus[seat]?.issue });
+    const latest = state.turns.findLast(item => item.assignee === seat);
+    const issue = health.health_ok
+      ? (latest?.status === "needs_human" ? latest.needs_human_reason : undefined)
+      : health.health_detail;
+    await setStatus(seat, { ...health, issue });
+    await updateBadge();
   }
-  if (run || !health.health_ok || state.room.paused || !turn || (turn.status !== "queued" && !turn.nudge_pending)) return;
+  if (!health.health_ok || state.room.paused || !turn) return;
+  if (run ? run.outcome || !turn.nudge_pending || turn.turn_id !== run.dispatch.turn_id : turn.status !== "queued") return;
+
+  if (!run) await setInflight(seat, turn.turn_id);
   const dispatch = await api("bridge/poll", { seat });
-  if (!dispatch) return;
-  // Poll is scoped only by seat on the server. Never forward a claim from another topic.
-  if (dispatch.turn_id !== turn.turn_id) {
-    await reportIssue(seat, "派发回合不匹配当前绑定的话题，请核对后重试", dispatch.turn_id);
+  if (!dispatch) {
+    if (!run) await setInflight(seat);
+    return;
+  }
+  // Poll is scoped only by seat on the server. Never forward a claim from another topic or run.
+  if (dispatch.turn_id !== turn.turn_id || dispatch.kind !== (run ? "nudge" : "turn")) {
+    await reportIssue(seat, "领取的派发不匹配当前回合，请核对后重试", dispatch.turn_id);
+    if (!run) await setInflight(seat);
+    return;
+  }
+  const message = { seat, prompt: buildTriggerText(dispatch, config.seatPrefixes[seat]), turn_id: dispatch.turn_id };
+  if (run) {
+    if (run.outcome) return;
+    const outcome = await tabMessage(binding.tabId, { type: "NUDGE_TURN", ...message });
+    if (outcome.error || !outcome.response.ok) run.outcome ??= outcome;
     return;
   }
   const pending = { dispatch };
   active.set(seat, pending);
-  void tabMessage(binding.tabId, { type: "DISPATCH_TURN", seat,
-    prompt: buildTriggerText(dispatch, config.seatPrefixes[seat]), turn_id: dispatch.turn_id,
+  void tabMessage(binding.tabId, { type: "DISPATCH_TURN", ...message, tabUrl: tab.url,
     turn_tag: dispatch.turn_tag, timeoutMs: 170000 }).then(outcome => {
-    pending.outcome = outcome;
+    pending.outcome ??= outcome;
     return tick();
   });
 }
@@ -246,10 +297,12 @@ async function bind(seat) {
 async function unbind(seat) {
   const binding = config.bindings[seat];
   if (!binding) return;
-  const run = active.get(seat);
+  const turnId = config.inflight[seat];
   const bindings = { ...config.bindings };
+  const inflight = { ...config.inflight };
   delete bindings[seat];
-  await persist({ bindings });
+  delete inflight[seat];
+  await persist({ bindings, inflight });
   active.delete(seat);
   heartbeatAt.delete(seat);
   await setStatus(seat, { health_ok: false, health_detail: "已解绑" });
@@ -258,8 +311,8 @@ async function unbind(seat) {
   const state = await api("state");
   const registered = state.seat_bindings.find(item => item.seat === seat);
   if (registered?.tab_id === binding.tabId && registered.topic_id === binding.topicId) {
-    if (run) {
-      const turn = await api(`turns/${encodeURIComponent(run.dispatch.turn_id)}`);
+    if (turnId) {
+      const turn = await api(`turns/${encodeURIComponent(turnId)}`);
       if (waiting.has(turn.status)) await api("bridge/report-issue", { seat, turn_id: turn.turn_id, reason: "标签页已手动解绑" });
     }
     await api("bridge/bind", { seat, topic_id: binding.topicId, bridge_version: version,
@@ -277,7 +330,8 @@ async function saveConfig(message) {
     throw new BridgeError("正在检查席位或处理回合，请稍后再更改连接设置");
   }
   const seatPrefixes = Object.fromEntries(seats.map(seat => [seat, message.seatPrefixes[seat].trim()]));
-  await persist({ adminUrl, adminToken, seatPrefixes, ...(endpointChanged ? { bindings: {}, lastStatus: {} } : {}) });
+  await persist({ adminUrl, adminToken, seatPrefixes,
+    ...(endpointChanged ? { bindings: {}, lastStatus: {}, inflight: {} } : {}) });
   await syncClock();
   await updateBadge();
 }

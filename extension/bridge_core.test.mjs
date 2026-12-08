@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setImmediate as drain } from "node:timers/promises";
 import { buildTriggerText, detectBlockerState, detectSeatFromUrl, evaluateCaptureProgress,
-  normalizeAdminUrl, validateBindingHealth } from "./bridge_core.js";
+  normalizeAdminUrl, sameConversation, validateBindingHealth } from "./bridge_core.js";
 
 test("seat detection is limited to the official HTTPS sites", () => {
   assert.equal(detectSeatFromUrl("https://chatgpt.com/c/123"), "chatgpt");
@@ -10,6 +11,24 @@ test("seat detection is limited to the official HTTPS sites", () => {
   for (const url of ["invalid", "http://chatgpt.com", "https://chatgpt.com:123", "https://chatgpt.com.example.com",
     "https://chatgpt.com@example.org", "https://user@chatgpt.com", "https://accounts.google.com", "file:///gemini.google.com"]) {
     assert.equal(detectSeatFromUrl(url), null, url);
+  }
+});
+
+test("conversation identity allows only the first assigned path on the pinned origin", () => {
+  for (const [seat, origin, home, path] of [
+    ["chatgpt", "https://chatgpt.com", "/", "/c"],
+    ["chatgpt", "https://chatgpt.openai.com", "/", "/c"],
+    ["gemini", "https://gemini.google.com", "/app/", "/app"],
+  ]) {
+    const same = (before, after) => sameConversation(new URL(before, origin), new URL(after, origin), seat);
+    const pinned = `${path}/first`;
+    assert.equal(same(home, `${pinned}/?source=home#latest`), true);
+    assert.equal(same(`${pinned}?a=1`, `${pinned}/#latest`), true);
+    assert.equal(same(pinned, `${path}/other`), false);
+    assert.equal(same(pinned, home), false);
+    assert.equal(same(home, `${path}/first/other`), false);
+    assert.equal(same(home, `https://example.com${pinned}`), false);
+    assert.equal(same(pinned, `https://example.com${pinned}`), false);
   }
 });
 
@@ -103,4 +122,184 @@ test("binding health needs both a composer and a send mechanism, not prior messa
     { health_ok: false, health_detail: "gemini 未找到输入框" });
   assert.deepEqual(validateBindingHealth({ ...healthy, sendButtonFound: false }),
     { health_ok: false, health_detail: "gemini 未找到发送方式" });
+});
+
+function globals(t, values) {
+  Object.assign(globalThis, values);
+  t.after(() => { for (const key of Object.keys(values)) delete globalThis[key]; });
+}
+
+test("worker claims and nudges the pinned run, and a restart reports instead of resending", async t => {
+  const seat = "chatgpt";
+  const tab = { id: 7, url: "https://chatgpt.com/", status: "complete" };
+  const queued = turn_id => ({ turn_id, assignee: seat, status: "queued", nudge_pending: false });
+  let turn = queued("first");
+  const state = { topic: { topic_id: "topic" }, room: { paused: false }, turns: [turn],
+    seat_bindings: [{ seat, topic_id: "topic", tab_id: tab.id }] };
+  const saved = { adminUrl: "http://localhost:43210", adminToken: "fixture-token",
+    bindings: { [seat]: { tabId: tab.id, tabUrl: tab.url, topicId: "topic" } },
+    lastStatus: { [seat]: { health_ok: false, issue: "连接已断开" } } };
+  let onAlarm, badge, complete;
+  let claimAvailable = true;
+  const messages = [];
+  const ignore = { addListener() {} };
+  globals(t, { chrome: {
+    runtime: { getManifest: () => ({ version: "0.2.0" }), onMessage: ignore, onStartup: ignore },
+    storage: { local: { setAccessLevel: async () => {}, get: async defaults => structuredClone({ ...defaults, ...saved }),
+      set: async changes => Object.assign(saved, structuredClone(changes)) } },
+    alarms: { get: async () => ({}), onAlarm: { addListener: listener => { onAlarm = listener; } } },
+    action: { setBadgeText: async ({ text }) => { badge = text; } },
+    tabs: { get: (_id, resolve) => resolve(tab), sendMessage: (_id, message, _options, resolve) => {
+      assert.equal("adminToken" in message, false);
+      switch (message.type) {
+        case "HEALTH_CHECK": resolve({ health_ok: true, health_detail: "网页就绪" }); break;
+        case "DISPATCH_TURN": messages.push(message); complete = resolve; break;
+        case "NUDGE_TURN": messages.push(message); resolve({ ok: true }); break;
+        default: assert.fail(message.type);
+      }
+    } },
+  } });
+  t.mock.method(globalThis, "setInterval", () => 1);
+  t.mock.method(globalThis, "fetch", async (url, { body }) => {
+    const path = new URL(url).pathname.slice(5);
+    const data = body && JSON.parse(body);
+    switch (path) {
+      case "state": return Response.json(state);
+      case `turns/${turn.turn_id}`: return Response.json(turn);
+      case "bridge/heartbeat": return Response.json({});
+      case "bridge/poll": {
+        assert.equal(saved.inflight[seat], turn.turn_id, "persist before requesting a claim");
+        if (!claimAvailable) return Response.json(null);
+        const kind = turn.status === "queued" ? "turn" : "nudge";
+        turn.status = "dispatched";
+        turn.nudge_pending = false;
+        return Response.json({ kind, prompt: kind, turn_id: turn.turn_id, turn_tag: tag, dispatch_nonce: "nonce" });
+      }
+      case "bridge/capture":
+        assert.equal(data.content, newReply);
+        turn.status = "draft_received";
+        return Response.json(turn);
+      case "bridge/report-issue":
+        assert.equal(data.turn_id, turn.turn_id);
+        turn.status = "needs_human";
+        turn.needs_human_reason = data.reason;
+        return Response.json(turn);
+      default: assert.fail(path);
+    }
+  });
+  const pulse = async () => { onAlarm({ name: "salon-poll" }); await drain(); };
+  await import("./background.js?first-worker");
+  await drain();
+  assert.deepEqual(messages.map(message => message.type), ["DISPATCH_TURN"]);
+  assert.equal(saved.lastStatus[seat].issue, undefined);
+  assert.equal(badge, "");
+
+  tab.url += "c/pinned";
+  state.room.paused = true;
+  turn.nudge_pending = true;
+  await pulse();
+  assert.equal(saved.bindings[seat].tabUrl, tab.url);
+  assert.equal(messages.length, 1);
+  assert.equal(turn.nudge_pending, true);
+  state.room.paused = false;
+  await pulse();
+  assert.deepEqual(messages.at(-1), { type: "NUDGE_TURN", seat, prompt: "nudge", turn_id: turn.turn_id });
+  complete({ ok: true, content: newReply });
+  await drain();
+  assert.equal(turn.status, "draft_received");
+  assert.deepEqual(saved.inflight, {});
+
+  turn.status = "published";
+  turn = queued("interrupted");
+  state.turns.push(turn);
+  await pulse();
+  assert.equal(saved.inflight[seat], turn.turn_id);
+  await import("./background.js?restarted-worker");
+  await drain();
+  assert.equal(messages.length, 3);
+  assert.equal(turn.status, "needs_human");
+  assert.match(turn.needs_human_reason, /后台中断/);
+  assert.deepEqual(saved.inflight, {});
+  await pulse();
+  assert.equal(saved.lastStatus[seat].health_ok, true);
+  assert.equal(saved.lastStatus[seat].issue, turn.needs_human_reason);
+  assert.equal(badge, "!");
+
+  tab.url = "https://chatgpt.com/c/other";
+  turn = queued("wrong-conversation");
+  state.turns.push(turn);
+  await pulse();
+  assert.equal(messages.length, 3);
+  assert.equal(saved.bindings[seat].tabUrl, "https://chatgpt.com/c/pinned");
+  assert.match(turn.needs_human_reason, /切换会话/);
+
+  tab.url = saved.bindings[seat].tabUrl;
+  turn = queued("empty-claim");
+  state.turns.push(turn);
+  claimAvailable = false;
+  await pulse();
+  assert.equal(messages.length, 3);
+  assert.deepEqual(saved.inflight, {});
+  assert.equal(badge, "");
+});
+
+test("the content bridge sends a same-turn nudge only when idle and advances its capture baseline", async t => {
+  const url = "https://chatgpt.com/c/pinned";
+  const visible = { getClientRects: () => [{}] };
+  const bubble = innerText => ({ ...visible, matches: () => false, innerText });
+  const messages = [bubble(previous)];
+  const sent = [];
+  const composer = { ...visible, isContentEditable: true, textContent: "", focus() {}, dispatchEvent() {} };
+  const send = { ...visible, getAttribute: () => null,
+    click() { sent.push(composer.textContent); composer.textContent = ""; } };
+  let onMessage, generating = false, confirmation = false;
+  globals(t, { chrome: { runtime: { id: "fixture", getURL: path => new URL(path, import.meta.url).href,
+    onMessage: { addListener: listener => { onMessage = listener; } } } },
+  location: { href: url }, getComputedStyle: () => ({ visibility: "visible" }),
+  HTMLTextAreaElement: class {}, InputEvent: class {},
+  document: { querySelectorAll(selector) {
+    if (selector === "#prompt-textarea") return [composer];
+    if (selector === 'button[data-testid="send-button"]') return [send];
+    if (selector === '[data-message-author-role="assistant"]') return messages;
+    if (generating && selector.includes('button[aria-label*="Stop"]')) return [visible];
+    if (confirmation && selector.startsWith("dialog[open]")) return [visible];
+    return [];
+  } } });
+  const timers = [];
+  t.mock.method(globalThis, "setTimeout", callback => timers.push(callback));
+  const tick = async () => { assert.equal(timers.length, 1); timers.shift()(); await drain(); };
+  await import("./content_bridge.js");
+  const request = (type, turn_id, args) => new Promise(resolve => onMessage(
+    { type, seat: "chatgpt", turn_id, ...args }, { id: "fixture" }, resolve));
+  const start = () => request("DISPATCH_TURN", "first", { tabUrl: url, prompt: "trigger", turn_tag: tag, timeoutMs: 170000 });
+  let finished = false;
+  const capture = start().then(result => { finished = true; return result; });
+  await drain();
+  assert.deepEqual(sent, ["trigger"]);
+
+  // Neither a different turn nor a visible Stop control may cause a second send.
+  await request("NUDGE_TURN", "other", { prompt: "wrong turn" });
+  await tick();
+  generating = true;
+  await request("NUDGE_TURN", "first", { prompt: "still generating" });
+  generating = false;
+  await tick();
+  assert.deepEqual(sent, ["trigger"]);
+  messages.push(bubble("截至催促前的回复"));
+  await request("NUDGE_TURN", "first", { prompt: "nudge" });
+  await tick();
+  assert.deepEqual(sent, ["trigger", "nudge"]);
+  for (let i = 0; i < 4; i++) await tick();
+  assert.equal(finished, false);
+  messages.push(bubble(newReply));
+  for (let i = 0; i < 4; i++) await tick();
+  assert.deepEqual(await capture, { ok: true, content: newReply });
+
+  const blocked = start();
+  await drain();
+  await request("NUDGE_TURN", "first", { prompt: "must not send" });
+  confirmation = true;
+  await tick();
+  assert.match((await blocked).issue, /人工确认/);
+  assert.deepEqual(sent, ["trigger", "nudge", "trigger"]);
 });

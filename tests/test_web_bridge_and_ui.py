@@ -119,6 +119,34 @@ class ConsoleServingTests(unittest.TestCase):
         auth = {"Origin": origin, "Authorization": f"Bearer {self.token}"}
         self.assertEqual(self.request("GET", "/api/state", auth)[0], 200)
 
+    def test_console_write_uses_same_origin_referrer_policy(self):
+        status, headers, page = self.request("GET", "/ui")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        auth = {"Origin": "null", "Authorization": f"Bearer {self.token}"}
+        self.assertEqual(self.request("POST", "/api/room/pause", auth)[0], 403)
+
+        markup = ConsoleMarkup()
+        markup.feed(page.decode("utf-8"))
+        script = """
+import assert from 'node:assert/strict';
+globalThis.document = { getElementById: () => ({ addEventListener() {} }) };
+globalThis.localStorage = { getItem: () => null };
+const realFetch = fetch;
+const origin = %s;
+globalThis.fetch = (path, options) => {
+  assert.equal(path, '/api/room/pause');
+  assert.equal(options.method, 'POST');
+  assert.equal(options.referrerPolicy, 'same-origin');
+  // Node does not populate the browser-managed Origin header.
+  return realFetch(new URL(path, origin), { ...options, headers: { ...options.headers, Origin: origin } });
+};
+%s
+const room = await api({ token: %s, controller: new AbortController() }, 'POST', 'room/pause', {});
+assert.equal(room.paused, true);
+""" % (json.dumps(self.server.url), markup.scripts[0], json.dumps(self.token))
+        node("--input-type=module", script=script)
+
 
 class ExtensionChecks(unittest.TestCase):
     def test_manifest_has_only_expected_permissions_and_existing_files(self):

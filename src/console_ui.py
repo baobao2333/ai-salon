@@ -198,7 +198,8 @@ async function api(current, method, path, data) {
   const body = JSON.stringify(data);
   let response, result;
   try {
-    response = await fetch(`/api/${path}`, { method, headers, body, redirect: 'error',
+    // Keep the same-origin Origin header on writes without relaxing the page policy.
+    response = await fetch(`/api/${path}`, { method, headers, body, redirect: 'error', referrerPolicy: 'same-origin',
       signal: AbortSignal.any([current.controller.signal, AbortSignal.timeout(8000)]) });
     result = await response.json();
   } catch (error) {
