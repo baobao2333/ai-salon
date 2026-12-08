@@ -74,3 +74,111 @@ export function validateBindingHealth({ seat, composerFound, sendButtonFound, as
   if (!sendButtonFound) return { health_ok: false, health_detail: `${seat} 未找到发送方式` };
   return { health_ok: true, health_detail: `网页就绪，已有 ${assistantCount} 条助手回复` };
 }
+
+function parseHttpUrl(raw) {
+  const text = String(raw || "").trim();
+  if (!text || !URL.canParse(text)) return null;
+  const parsed = new URL(text);
+  return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed : null;
+}
+
+function scanBalancedUrl(str, start) {
+  let i = start;
+  let depth = 0;
+  while (i < str.length) {
+    const ch = str[i];
+    if (/[\s<>"'\u3000-\u303F\uFF00-\uFFEF\u2018-\u201F]/.test(ch)) break;
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      if (depth === 0) break;
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return { url: str.slice(start, i), end: i, balanced: depth === 0 };
+}
+
+function extractGeminiSearchCitation(q, cleanLabel) {
+  // 1. Explicit Markdown link embedded inside Google search query (e.g. ...，[原文链接](https://...))
+  let pos = 0;
+  while (pos < q.length) {
+    const open = q.indexOf("[", pos);
+    if (open === -1) break;
+    const mid = q.indexOf("](", open + 1);
+    if (mid === -1) break;
+    const after = mid + 2;
+    if (q.startsWith("https://", after) || q.startsWith("http://", after)) {
+      const { url, end, balanced } = scanBalancedUrl(q, after);
+      if (balanced && q[end] === ")" && parseHttpUrl(url)) {
+        const cleanedTitle = `${q.slice(0, open)} ${q.slice(end + 1)}`
+          .replace(/[，,。.;；:：\s]+$/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+        return { embeddedUrl: url, title: cleanedTitle };
+      }
+    }
+    pos = open + 1;
+  }
+
+  // 2. Footnote-style citation (^1 / 1) carrying a standalone URL (never rewrite search operators or unclosed markdown links)
+  if (/^\^?\d{1,3}$/.test(cleanLabel)) {
+    const idx = q.search(/https?:\/\//);
+    if (idx !== -1) {
+      const prefix = q.slice(0, idx);
+      if (!/(?:^|\s)[a-z]+:$/i.test(prefix) && !prefix.endsWith("](")) {
+        const { url, end, balanced } = scanBalancedUrl(q, idx);
+        const trimmedUrl = url.replace(/[.,;:!?'"`]+$/, "");
+        if (balanced && parseHttpUrl(trimmedUrl)) {
+          const cleanedTitle = `${prefix} ${q.slice(end)}`
+            .replace(/[，,。.;；:：\s]+$/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+          return { embeddedUrl: trimmedUrl, title: cleanedTitle };
+        }
+      }
+    }
+  }
+  return { embeddedUrl: "", title: q.replace(/\s+/g, " ").trim() };
+}
+
+export function unwrapLinkInfo(label, rawHref, rawTitle = "") {
+  const cleanLabel = String(label || "").replace(/\s+/g, " ").trim();
+  let title = String(rawTitle || "").replace(/\s+/g, " ").trim();
+  let parsed = parseHttpUrl(rawHref);
+  if (!parsed) return null;
+
+  const isGoogleHost = host => host === "www.google.com" || host === "google.com";
+  if (isGoogleHost(parsed.hostname.toLowerCase()) && parsed.pathname === "/url") {
+    const inner = parseHttpUrl(parsed.searchParams.get("q") || parsed.searchParams.get("url"));
+    if (inner) parsed = inner;
+  }
+  if (isGoogleHost(parsed.hostname.toLowerCase()) && parsed.pathname === "/search") {
+    const q = (parsed.searchParams.get("q") || "").trim();
+    if (q) {
+      const { embeddedUrl, title: extractedTitle } = extractGeminiSearchCitation(q, cleanLabel);
+      if (extractedTitle && !title) title = extractedTitle;
+      const inner = parseHttpUrl(embeddedUrl);
+      if (inner) {
+        parsed = inner;
+      } else if (/^\^?\d{1,3}$/.test(cleanLabel) && parsed.href.length > 260 && extractedTitle) {
+        parsed = new URL(`https://www.google.com/search?q=${encodeURIComponent(extractedTitle.slice(0, 120))}`);
+      }
+    }
+  }
+  return { label: cleanLabel, url: parsed.href, title };
+}
+
+export function normalizeCapturedLink(label, rawHref, rawTitle = "") {
+  const info = unwrapLinkInfo(label, rawHref, rawTitle);
+  if (!info) return String(label || "").trim();
+  if (!info.label) return "";
+  const safeUrl = info.url.replace(/\(/g, "%28").replace(/\)/g, "%29");
+  const safeLabel = info.label.replace(/\\/g, "\\\\").replace(/\[/g, "\\[").replace(/\]/g, "\\]");
+  if (info.label === info.url && !info.title) return safeUrl;
+  if (info.title && info.title !== info.label && info.title !== info.url) {
+    const safeTitle = info.title.replace(/\\/g, "\\\\").replace(/"/g, "'").slice(0, 180);
+    return `[${safeLabel}](${safeUrl} "${safeTitle}")`;
+  }
+  return `[${safeLabel}](${safeUrl})`;
+}

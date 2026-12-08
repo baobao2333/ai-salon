@@ -81,7 +81,7 @@
     return [];
   }
 
-  function findReplyByTurnTag(turnTag) {
+  function findReplyByTurnTag(turnTag, helpers) {
     if (!turnTag || !document.body) return "";
     const tagRe = /\[TURN-\d{2}-[0-9A-F]{4}\]/g;
     // 1. Find the tightest visible element whose rendered innerText contains turnTag
@@ -98,7 +98,7 @@
         deepest = node;
       }
     }
-    if (deepest) return extractMarkdown(deepest);
+    if (deepest) return extractMarkdown(deepest, helpers);
 
     // 2. Final zero-selector fallback: slice directly from document.body.innerText starting at turnTag.
     const full = document.body.innerText || "";
@@ -114,33 +114,126 @@
     return slice.trim();
   }
 
-  function extractMarkdown(root) {
-    const walk = node => {
+  const SKIP_TAGS = /^(button|svg|style|script|nav|noscript|footer|related-queries|suggested-prompts|message-actions|response-actions|sources-carousel|mat-chip-listbox|source-footnote-popover)$/;
+  const SKIP_SELECTOR = '.sr-only, [data-test-id="related-queries"], .related-queries, .suggested-prompts, .follow-up-suggestions, .response-footer, .feedback-container';
+
+  function wrapInline(inner, marker) {
+    if (!inner || !inner.trim() || inner.includes("\n")) return inner || "";
+    const lead = inner.match(/^\s*/)[0];
+    const trail = inner.match(/\s*$/)[0];
+    const body = inner.trim();
+    if (body.startsWith(marker) && body.endsWith(marker)) return inner;
+    return `${lead}${marker}${body}${marker}${trail}`;
+  }
+
+  const SALON_MARKER_RE = /^(?:\*{0,2})-{2,}\s*SALON\s*-{2,}(?:\*{0,2})$/i;
+
+  function extractMarkdown(root, helpers) {
+    const codeBlocks = [];
+    const stashCode = block => {
+      const token = `\u0000CODEBLOCK${codeBlocks.length}\u0000`;
+      codeBlocks.push(block);
+      return token;
+    };
+
+    const formatTable = tableNode => {
+      const rows = [];
+      const rowNodes = [...(tableNode.querySelectorAll?.("tr") || [])].filter(tr =>
+        visible(tr) && tr.closest?.("table") === tableNode);
+      for (const tr of rowNodes) {
+        const cells = [...(tr.children || [])]
+          .filter(c => c.nodeType === 1 && /^(th|td)$/i.test(c.tagName || "") && visible(c))
+          .map(c => [...(c.childNodes || [])].map(child => walk(child, 0)).join("")
+            .replace(/\s*\n+\s*/g, " ").replace(/\|/g, "\\|").trim());
+        if (cells.some(Boolean)) rows.push(cells);
+      }
+      if (!rows.length) return "";
+      const cols = Math.max(...rows.map(r => r.length));
+      const pad = r => Array.from({ length: cols }, (_, idx) => r[idx] || "");
+      const header = pad(rows[0]);
+      const sep = header.map(() => "---");
+      const lines = [
+        `| ${header.join(" | ")} |`,
+        `| ${sep.join(" | ")} |`,
+        ...rows.slice(1).map(r => `| ${pad(r).join(" | ")} |`),
+      ];
+      return `\n\n${lines.join("\n")}\n\n`;
+    };
+
+    const walk = (node, depth = 0) => {
+      if (!node) return "";
       if (node.nodeType === 3) return node.nodeValue || "";
       if (node.nodeType !== 1 || !visible(node)) return "";
-      const tag = node.tagName.toLowerCase();
-      if (/^(button|svg|style|script|nav|noscript)$/.test(tag) || node.classList?.contains("sr-only")) return "";
+      const tag = String(node.tagName || "").toLowerCase();
+      if (SKIP_TAGS.test(tag) || node.matches?.(SKIP_SELECTOR)) return "";
       if (tag === "br") return "\n";
+      if (tag === "hr") return "\n\n---\n\n";
       if (tag === "pre") {
-        const code = node.querySelector("code");
-        const lang = (code?.className.match(/language-([a-z0-9_-]+)/i) || [])[1] || "";
-        return `\n\`\`\`${lang}\n${(code ?? node).textContent.replace(/\n$/, "")}\n\`\`\`\n`;
+        const code = node.querySelector?.("code");
+        const lang = ((code?.className || "").match(/language-([a-z0-9_+-]+)/i) || [])[1] || "";
+        const rawCode = (code ?? node).textContent.replace(/\n$/, "");
+        return `\n\n${stashCode(`\`\`\`${lang}\n${rawCode}\n\`\`\``)}\n\n`;
       }
-      if (tag === "code" && !node.closest("pre")) return `\`${node.textContent}\``;
-      if (tag === "a" && node.getAttribute("href")) {
-        const label = node.innerText.trim();
-        const href = node.href;
+      if (tag === "code" && !node.closest?.("pre")) {
+        const rawCode = node.textContent || "";
+        return rawCode.includes("`") ? `\`\` ${rawCode} \`\`` : `\`${rawCode}\``;
+      }
+      if (tag === "table") return formatTable(node);
+      if (tag === "a" && node.getAttribute?.("href")) {
+        const label = (node.innerText || node.textContent || "").trim();
+        const href = node.href || node.getAttribute("href");
+        const title = node.getAttribute("title") || "";
+        if (helpers?.normalizeCapturedLink) return helpers.normalizeCapturedLink(label, href, title);
         return label && label !== href ? `[${label}](${href})` : href;
       }
-      const inner = [...node.childNodes].map(walk).join("");
-      if (/^(p|div|li|h[1-6]|tr|blockquote)$/.test(tag)) return `${inner}\n`;
+      if (tag === "ul" || tag === "ol") {
+        const items = [...(node.children || [])].filter(c => c.nodeType === 1 && String(c.tagName || "").toLowerCase() === "li" && visible(c));
+        if (items.length) {
+          const indent = "  ".repeat(depth);
+          const contIndent = "  ".repeat(depth + 1);
+          const startAttr = Number.parseInt(node.getAttribute?.("start") ?? "", 10);
+          let nextNum = Number.isFinite(startAttr) ? startAttr : 1;
+          const rendered = items.map(li => {
+            let prefix = "- ";
+            if (tag === "ol") {
+              const liVal = Number.parseInt(li.getAttribute?.("value") ?? "", 10);
+              const num = Number.isFinite(liVal) ? liVal : nextNum;
+              prefix = `${num}. `;
+              nextNum = num + 1;
+            }
+            const body = [...(li.childNodes || [])].map(child => walk(child, depth + 1)).join("")
+              .replace(/\n{3,}/g, "\n\n").trim();
+            if (!body) return "";
+            const lines = body.split("\n");
+            return `${indent}${prefix}${lines[0]}${lines.length > 1 ? "\n" + lines.slice(1).map(l => (!l.trim() ? "" : l.startsWith(contIndent) ? l : `${contIndent}${l.trimStart()}`)).join("\n") : ""}`;
+          }).filter(Boolean).join("\n");
+          return rendered ? (depth === 0 ? `\n\n${rendered}\n\n` : `\n${rendered}`) : "";
+        }
+      }
+      const inner = [...(node.childNodes || [])].map(child => walk(child, depth)).join("");
+      if (/^h[1-6]$/.test(tag)) {
+        const heading = inner.replace(/\s*\n+\s*/g, " ").trim();
+        if (!heading) return "";
+        if (SALON_MARKER_RE.test(heading)) return "\n\n---SALON---\n\n";
+        return `\n\n${"#".repeat(Number(tag[1]))} ${heading}\n\n`;
+      }
+      if (tag === "strong" || tag === "b") return wrapInline(inner, "**");
+      if (tag === "em" || tag === "i") return wrapInline(inner, "*");
+      if (tag === "del" || tag === "s") return wrapInline(inner, "~~");
+      if (tag === "blockquote") {
+        const quoted = inner.trim().split("\n").map(line => `> ${line}`).join("\n");
+        return quoted ? `\n\n${quoted}\n\n` : "";
+      }
+      if (tag === "p") return inner.trim() ? `\n\n${inner.trim()}\n\n` : "";
+      if (tag === "div" || tag === "li" || tag === "tr") return inner ? `${inner}\n` : "";
       return inner;
     };
-    const md = walk(root).replace(/\n{3,}/g, "\n\n").trim();
+    const cleaned = walk(root, 0).replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+    const md = cleaned.replace(/\u0000CODEBLOCK(\d+)\u0000/g, (_, idx) => codeBlocks[Number(idx)] ?? "");
     return md || root.innerText;
   }
 
-  function assistantText(node) {
+  function assistantText(node, helpers) {
     // Gemini can expose both a message-content wrapper and its .markdown child.
     // ChatGPT articles can wrap tool-call headers around the actual .markdown reply.
     let body = node;
@@ -152,7 +245,7 @@
         ?? node.querySelector(".markdown")
         ?? node;
     }
-    return body && visible(body) ? extractMarkdown(body) : "";
+    return body && visible(body) ? extractMarkdown(body, helpers) : "";
   }
 
   function hasConfirmModal(helpers) {
@@ -274,11 +367,11 @@
       conversation = current;
       const isGenerating = Boolean(findVisible(config.generating));
       const prevText = progress.lastText;
-      let currentMessages = nodes.map(assistantText);
+      let currentMessages = nodes.map(node => assistantText(node, helpers));
       let effectiveBaseline = baselineCount;
       // Selector-independent fallback: if the unique turn tag is visibly rendered on page, capture its container directly.
       if (!currentMessages.slice(baselineCount).some(t => t.trim() !== "")) {
-        const tagText = findReplyByTurnTag(turn_tag);
+        const tagText = findReplyByTurnTag(turn_tag, helpers);
         if (tagText) {
           currentMessages = [tagText];
           effectiveBaseline = 0;
@@ -331,7 +424,7 @@
       if (findVisible(config.generating)) return { ok: false, generating: true };
       const tags = Array.isArray(message.turn_tags) ? message.turn_tags : [];
       for (const tag of tags) {
-        const text = findReplyByTurnTag(tag);
+        const text = findReplyByTurnTag(tag, helpers);
         if (text && text.includes(tag) && text.trim().length > tag.length + 10) {
           return { ok: true, turn_tag: tag, content: text };
         }
@@ -341,10 +434,10 @@
     if (message.type === "RECOVER_BY_TAG") {
       const config = configs[seat];
       if (findVisible(config.generating)) return { ok: false, generating: true };
-      const text = findReplyByTurnTag(message.turn_tag);
+      const text = findReplyByTurnTag(message.turn_tag, helpers);
       if (text && text.includes(message.turn_tag)) return { ok: true, content: text };
       const nodes = assistantNodes(config);
-      const found = nodes.map(assistantText).findLast(t => t.includes(message.turn_tag));
+      const found = nodes.map(node => assistantText(node, helpers)).findLast(t => t.includes(message.turn_tag));
       return found ? { ok: true, content: found } : { ok: false };
     }
     if (message.type === "NUDGE_TURN") {

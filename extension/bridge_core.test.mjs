@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as drain } from "node:timers/promises";
 import { buildTriggerText, detectBlockerState, detectSeatFromUrl, evaluateCaptureProgress,
-  normalizeAdminUrl, sameConversation, validateBindingHealth } from "./bridge_core.js";
+  normalizeAdminUrl, normalizeCapturedLink, sameConversation, unwrapLinkInfo, validateBindingHealth } from "./bridge_core.js";
 
 test("seat detection is limited to the official HTTPS sites", () => {
   assert.equal(detectSeatFromUrl("https://chatgpt.com/c/123"), "chatgpt");
@@ -124,6 +124,48 @@ test("binding health needs both a composer and a send mechanism, not prior messa
     { health_ok: false, health_detail: "gemini 未找到输入框" });
   assert.deepEqual(validateBindingHealth({ ...healthy, sendButtonFound: false }),
     { health_ok: false, health_detail: "gemini 未找到发送方式" });
+});
+
+test("captured link normalization unwraps Gemini Google search citations and rejects unsafe URLs", () => {
+  const geminiHref = "https://www.google.com/search?q=" + encodeURIComponent(
+    "新华网，《2027年经济工作会议通稿》（2026年12月7日），[原文链接](https://www.news.cn/fortune/20261208/abc/c.html)"
+  );
+  const unwrapped = unwrapLinkInfo("^1", geminiHref);
+  assert.equal(unwrapped.url, "https://www.news.cn/fortune/20261208/abc/c.html");
+  assert.equal(unwrapped.title, "新华网，《2027年经济工作会议通稿》（2026年12月7日）");
+  assert.equal(
+    normalizeCapturedLink("^1", geminiHref),
+    '[^1](https://www.news.cn/fortune/20261208/abc/c.html "新华网，《2027年经济工作会议通稿》（2026年12月7日）")',
+  );
+
+  // Redirect wrapper unwrapping & parenthesis escaping
+  assert.equal(
+    normalizeCapturedLink("维基词条", "https://www.google.com/url?q=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FAI_(disambiguation)"),
+    "[维基词条](https://en.wikipedia.org/wiki/AI_%28disambiguation%29)",
+  );
+
+  // Long search wrapper without embedded URL stays compact
+  const longQuery = "https://www.google.com/search?q=" + encodeURIComponent("很长的参考来源说明".repeat(40));
+  const compacted = normalizeCapturedLink("^2", longQuery);
+  assert.ok(compacted.startsWith("[^2](https://www.google.com/search?q="));
+  assert.ok(compacted.length < 1500);
+
+  // Regular Google search links (e.g. site: operator) must preserve search destination
+  const siteSearch = "https://www.google.com/search?q=" + encodeURIComponent("site:https://example.org 政策");
+  const preserved = unwrapLinkInfo("查看搜索结果", siteSearch);
+  assert.equal(preserved.url, siteSearch);
+  assert.equal(preserved.title, "site:https://example.org 政策");
+
+  // Malformed/unclosed citation link must terminate in linear time and keep original URL
+  const adversarial = "https://www.google.com/search?q=" + encodeURIComponent(`[原文链接](https://${"a".repeat(2000)}(`);
+  const t0 = performance.now();
+  const safeFallback = unwrapLinkInfo("^3", adversarial);
+  assert.ok(performance.now() - t0 < 200, "unwrapLinkInfo must be linear-time on malformed citations");
+  assert.ok(safeFallback.url.startsWith("https://www.google.com/search?q="));
+
+  // Unsafe schemes and icon-only empty anchors are stripped cleanly
+  assert.equal(normalizeCapturedLink("点我", "javascript:alert(1)"), "点我");
+  assert.equal(normalizeCapturedLink("", geminiHref), "");
 });
 
 function globals(t, values) {
@@ -378,4 +420,80 @@ test("content bridge pins before sending and queues a same-turn nudge until gene
   for (let i = 0; i < 15; i++) await tick();
   assert.match((await blocked).issue, /人工确认/);
   assert.deepEqual(sent, ["trigger", "nudge", "trigger"]);
+
+  // Structured Markdown & Gemini citation extraction through RECOVER_BY_TAG
+  const makeText = nodeValue => ({ nodeType: 3, nodeValue });
+  const makeEl = (tagName, attrs = {}, children = []) => {
+    const node = {
+      ...visible,
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      attrs,
+      childNodes: children,
+      children: children.filter(c => c.nodeType === 1),
+      parentNode: null,
+      href: attrs.href || "",
+      className: attrs.class || "",
+      getAttribute: k => attrs[k] ?? null,
+      matches: () => false,
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.tagName && cur.tagName.toLowerCase() === sel.toLowerCase()) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = n => {
+          for (const c of n.children || []) {
+            if (c.tagName && c.tagName.toLowerCase() === sel.toLowerCase()) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      get textContent() { return this.childNodes.map(c => c.nodeType === 3 ? c.nodeValue : c.textContent).join(""); },
+      get innerText() { return this.textContent; },
+    };
+    for (const c of children) if (c.nodeType === 1) c.parentNode = node;
+    return node;
+  };
+  const citeHref = "https://www.google.com/search?q=" + encodeURIComponent("新华网，《通稿》，[原文链接](https://www.news.cn/a.html)");
+  const richBubble = makeEl("div", {}, [
+    makeEl("p", {}, [makeText("[TURN-99-ABCD]")]),
+    makeEl("h2", {}, [makeText("核心判断")]),
+    makeEl("p", {}, [
+      makeText("详见"),
+      makeEl("strong", {}, [makeText("就业优先")]),
+      makeEl("a", { href: citeHref }, [makeText("^1")]),
+    ]),
+    makeEl("table", {}, [
+      makeEl("tr", {}, [makeEl("th", {}, [makeText("指标")]), makeEl("th", {}, [makeText("含义")])]),
+      makeEl("tr", {}, [makeEl("td", {}, [makeText("留任率")]), makeEl("td", {}, [makeText("半年在岗")])]),
+    ]),
+    makeEl("ol", { start: "4" }, [
+      makeEl("li", {}, [makeText("验收")]),
+      makeEl("li", { value: "7" }, [makeText("归档")]),
+    ]),
+    makeEl("pre", {}, [makeEl("code", { class: "language-py" }, [makeText("a = 1  \nb = 2\t")])]),
+    makeEl("h3", {}, [makeText("---SALON---")]),
+    makeEl("p", {}, [makeText("状态: 可收口\n共识: 已确认\n分歧: 暂无\n下一问: 无")]),
+    makeEl("related-queries", {}, [makeText("围绕本轮辩论的延伸方向：")]),
+  ]);
+  messages.push(richBubble);
+  const recovered = await request("RECOVER_BY_TAG", undefined, { turn_tag: "[TURN-99-ABCD]" });
+  assert.equal(recovered.ok, true);
+  assert.match(recovered.content, /## 核心判断/);
+  assert.match(recovered.content, /\*\*就业优先\*\*\[\^1\]\(https:\/\/www\.news\.cn\/a\.html "新华网，《通稿》"\)/);
+  assert.match(recovered.content, /\| 指标 \| 含义 \|\n\| --- \| --- \|\n\| 留任率 \| 半年在岗 \|/);
+  assert.match(recovered.content, /4\. 验收\n7\. 归档/);
+  assert.ok(recovered.content.includes("```py\na = 1  \nb = 2\t\n```"), "code block trailing whitespace must be preserved");
+  assert.ok(recovered.content.includes("\n---SALON---\n"), "heading-styled SALON marker must normalize to plain marker");
+  assert.equal(recovered.content.includes("### ---SALON---"), false);
+  assert.equal(recovered.content.includes("google.com/search"), false);
+  assert.equal(recovered.content.includes("围绕本轮辩论的延伸方向"), false);
 });
