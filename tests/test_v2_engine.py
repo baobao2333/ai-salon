@@ -318,11 +318,16 @@ class EngineTest(EngineFixture):
         nudged = self.store.request_nudge(turn["turn_id"])
         self.assertTrue(nudged["nudge_pending"])
         self.assertEqual(nudged["nudge_count"], 1)
-        self.assertEqual(self.store.request_nudge(turn["turn_id"]), nudged)
         self.assertEqual(self.store.claim_next_dispatch("chatgpt")["kind"], "nudge")
         self.assertIsNone(self.store.claim_next_dispatch("chatgpt"))
         self.assertEqual(self.store.request_nudge(turn["turn_id"])["status"], "needs_human")
         self.assertEqual(self.store.get_turn_packet("chatgpt")["reason"], "not_your_turn")
+        offline_turn = self.store.create_turn("chatgpt", "Offline bridge nudge test", auto_dispatch=True)
+        self.assertTrue(self.store.request_nudge(offline_turn["turn_id"])["nudge_pending"])
+        # Even if the bridge never polled the pending nudge, exceeding max_nudges must escalate.
+        escalated = self.store.request_nudge(offline_turn["turn_id"])
+        self.assertEqual(escalated["status"], "needs_human")
+        self.assertFalse(escalated["nudge_pending"])
 
 
 class AdminTest(EngineFixture):
@@ -361,7 +366,9 @@ class AdminTest(EngineFixture):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
         self.assertEqual(self.request("GET", "/api/state", authenticated=False)[0], 401)
         self.assertEqual(self.request("POST", "/api/topics", {"title": "Nope", "goal": "Nope"}, token="bad")[0], 401)
-        self.assertEqual(self.request("OPTIONS", "/api/state", authenticated=False, origin=self.extension)[0], 401)
+        self.assertEqual(self.request("OPTIONS", "/api/state", authenticated=False)[0], 401)
+        self.assertEqual(self.request("OPTIONS", "/api/state", authenticated=False, origin=self.extension)[:2], (204, self.extension))
+        self.assertEqual(self.request("OPTIONS", "/api/state", authenticated=False, origin="https://example.com")[0], 403)
         self.assertEqual(self.request("OPTIONS", "/api/state", origin=self.extension)[:2], (204, self.extension))
         for origin in ("null", "https://example.com", self.server.url + ".example", self.extension + "/spoof"):
             self.assertEqual(self.request("GET", "/api/state", origin=origin)[:2], (403, None))

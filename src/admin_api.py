@@ -152,6 +152,8 @@ class AdminHandler(BaseHTTPRequestHandler):
         origin = origins[0]
         if len(origins) != 1 or (origin and origin not in self.server.origins and not EXTENSION_ORIGIN.fullmatch(origin)):
             return self.respond(403, {"error": "Origin is not allowed."})
+        if self.command == "OPTIONS" and origin:
+            return self.respond(204, origin=origin)
         auth = self.headers.get_all("Authorization", [""])
         if len(auth) != 1 or not hmac.compare_digest(auth[0].encode("latin1"), self.server.bearer):
             return self.respond(401, {"error": "Unauthorized."}, origin=origin)
