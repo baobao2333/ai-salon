@@ -261,6 +261,88 @@ class LoopTest(unittest.TestCase):
         self.assertEqual([t["status"] for t in state["turns"]], ["published", "published"])
         self.assert_stopped()
 
+    def assert_manual_cap_converges(self, step):
+        self.store.update_topic(self.topic_id, summary_state=SUMMARY, auto_config={"max_rounds": 2})
+        for seat in ("chatgpt", "gemini"):
+            turn = self.store.create_turn(seat, "手动讨论")
+            self.draft(self.receive(seat), "手动发表的论据")
+            message = self.store.publish_turn(turn["turn_id"])["message"]
+        cancelled = self.store.create_turn("chatgpt", "不用额外讨论")
+        self.store.cancel_turn(cancelled["turn_id"])
+        before = self.store.snapshot_state()
+
+        result = step()
+        self.assertEqual(result["action"], "converged_max_rounds")
+        self.assertEqual(result["published_seq"], message["seq"])
+        brief = result["final_brief"]
+        self.assertEqual(brief["consensus"], SUMMARY["consensus"])
+        self.assertEqual(brief["preserved_disagreements"], SUMMARY["disagreements"])
+        after = self.store.snapshot_state()
+        self.assertEqual(after["turns"], before["turns"])
+        self.assertEqual(after["public_messages"], before["public_messages"])
+        self.assertEqual(after["topic"]["phase"], "awaiting_approval")
+        self.assertEqual(after["topic"]["summary_state"], {**SUMMARY, "final_brief": brief})
+        self.assert_stopped()
+        self.runner.assert_not_called()
+
+    def test_start_converges_if_manual_rounds_already_reached_cap(self):
+        self.assert_manual_cap_converges(self.loop.start_loop)
+
+    def test_tick_converges_if_manual_rounds_already_reached_cap(self):
+        self.store.update_topic(self.topic_id, phase="debate", auto_config={"auto_loop": True})
+        self.assert_manual_cap_converges(self.tick)
+
+    def test_start_with_invalid_citation_leaves_topic_unchanged(self):
+        before = self.store.snapshot_state()
+        self.clock += timedelta(seconds=1)
+        with self.assertRaisesRegex(SalonError, "Citations must refer to active public messages"):
+            self.start(cited_seqs=[1])
+        self.assertEqual(self.store.snapshot_state(), before)
+
+    def test_start_refuses_two_inflight_turns_without_changing_state(self):
+        for seat in ("chatgpt", "gemini"):
+            self.store.create_turn(seat, "手动讨论")
+        before = self.store.snapshot_state()
+        with self.assertRaisesRegex(SalonError, "两个在途回合"):
+            self.start()
+        self.assertEqual(self.store.snapshot_state(), before)
+
+    def test_tick_halts_with_two_inflight_turns_without_reviewing_draft(self):
+        self.store.update_topic(self.topic_id, phase="debate", auto_config={"auto_loop": True})
+        for seat in ("chatgpt", "gemini"):
+            self.store.create_turn(seat, "手动讨论")
+        self.draft(self.receive("gemini"), "不应自动发表的草稿")
+        before = self.store.snapshot_state()
+
+        result = self.tick()
+        self.assertEqual(result["action"], "halted")
+        self.assertIn("两个在途回合", result["reason"])
+        after = self.store.snapshot_state()
+        self.assertEqual(after["turns"], before["turns"])
+        self.assertEqual(after["public_messages"], before["public_messages"])
+        self.assertEqual(after["topic"]["phase"], "debate")
+        self.assert_stopped()
+        self.runner.assert_not_called()
+
+    def test_takes_over_sole_inflight_turn_before_a_later_cancelled_turn(self):
+        previous = self.store.create_turn("chatgpt", "手动讨论")
+        self.store.cancel_turn(previous["turn_id"], "需要重新聚焦")
+        turn = self.store.create_turn("chatgpt", "重新聚焦")
+        self.draft(self.receive("chatgpt"), "仍然偏题")
+        later = self.store.create_turn("gemini", "手动讨论")
+        self.store.cancel_turn(later["turn_id"])
+        self.runner.return_value = decision("reject_and_refocus", refocus_instruction="回到原文。")
+
+        result = self.loop.start_loop()
+        self.assertEqual((result["action"], result["turn_id"]), ("already_running", turn["turn_id"]))
+        self.assertEqual(self.store.get_topic()["phase"], "debate")
+        result = self.tick()
+        self.assertEqual((result["action"], result["turn_id"]), ("needs_human", turn["turn_id"]))
+        self.assertIn("Refocus limit reached", result["reason"])
+        self.assertEqual([t["status"] for t in self.store.snapshot_state()["turns"]],
+                         ["cancelled", "needs_human", "cancelled"])
+        self.assert_stopped()
+
     def test_malformed_moderator_response_is_not_published(self):
         turn_id = self.start()
         self.draft(self.receive("chatgpt"), "草稿")
