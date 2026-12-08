@@ -290,6 +290,17 @@ test("worker pins conversations, recovers claims and isolates endpoint changes",
   assert.equal(turn.status, "dispatched", "a delayed reply must not be captured by the new service");
   assert.equal(saved.bindings[seat].topicId, "new-topic");
   assert.deepEqual(saved.inflight, {});
+
+  // Switching to another topic automatically adopts an unused blank home chat tab.
+  assert.equal((await request({ type: "UNBIND_SEAT", seat })).ok, true);
+  tab.url = home;
+  assert.equal((await request({ type: "BIND_CURRENT_TAB", seat })).ok, true);
+  state.topic = { topic_id: "adopted-topic" };
+  turn = queued("adopted-turn");
+  state.turns = [turn];
+  await pulse();
+  assert.equal(saved.bindings[seat].topicId, "adopted-topic");
+  assert.equal(turn.status, "dispatched");
 });
 
 test("content bridge pins before sending and queues a same-turn nudge until generation stops", async t => {

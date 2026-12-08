@@ -164,8 +164,8 @@ async function pollSeat(seat, state) {
   }
 
   const tab = await getTab(binding.tabId);
-  const sameTopic = binding.topicId === state.topic.topic_id;
-  const turn = sameTopic ? state.turns.find(item => item.assignee === seat && waiting.has(item.status)) : undefined;
+  let sameTopic = binding.topicId === state.topic.topic_id;
+  let turn = sameTopic ? state.turns.find(item => item.assignee === seat && waiting.has(item.status)) : undefined;
   if (!tab || detectSeatFromUrl(tab.url) !== seat) {
     const reason = tab ? "绑定标签页已离开对应的网页" : "绑定标签页已关闭";
     // A pending tab message reports its own disconnect, even if the active topic has changed.
@@ -194,9 +194,36 @@ async function pollSeat(seat, state) {
       topicConversations: { ...config.topicConversations, [convKey]: binding.topicId },
     });
   }
-  if (!sameTopic) return;
+  if (!sameTopic) {
+    if (run) return;
+    const convPath = current.pathname.replace(/\/$/, "");
+    const isBlankHome = (seat === "chatgpt" && convPath === "") || (seat === "gemini" && convPath === "/app");
+    if (isBlankHome) {
+      const fresh = await checkHealth(binding.tabId, seat);
+      if (fresh.health_ok && (fresh.assistant_count ?? 0) === 0) {
+        await api("bridge/bind", { seat, topic_id: state.topic.topic_id, tab_id: binding.tabId, tab_url: tab.url,
+          bridge_version: version, health_ok: fresh.health_ok, health_detail: fresh.health_detail });
+        const updated = { ...binding, topicId: state.topic.topic_id, tabUrl: tab.url };
+        await persist({ bindings: { ...config.bindings, [seat]: updated } });
+        await setStatus(seat, fresh);
+        await updateBadge();
+        heartbeatAt.set(seat, Date.now());
+        sameTopic = true;
+        turn = state.turns.find(item => item.assignee === seat && waiting.has(item.status));
+        state.seat_bindings = [...state.seat_bindings.filter(item => item.seat !== seat),
+          { seat, tab_id: binding.tabId, topic_id: state.topic.topic_id, health_ok: true }];
+      }
+    }
+    if (!sameTopic) {
+      const issue = "当前标签页绑定在旧话题，请为新话题新开空白聊天并重新绑定";
+      await setStatus(seat, { health_ok: false, health_detail: issue, issue });
+      await updateBadge();
+      return;
+    }
+  }
+  const activeBinding = config.bindings[seat];
   const registered = state.seat_bindings.find(item => item.seat === seat);
-  if (registered?.tab_id !== binding.tabId || registered.topic_id !== binding.topicId) {
+  if (registered?.tab_id !== activeBinding.tabId || registered.topic_id !== activeBinding.topicId) {
     const issue = "本机服务中的席位绑定已变化，请重新绑定";
     await setStatus(seat, { health_ok: false, health_detail: issue, issue });
     await updateBadge();
