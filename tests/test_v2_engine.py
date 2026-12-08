@@ -428,6 +428,9 @@ class AdminTest(EngineFixture):
         self.assertEqual(approved["phase"], "closed")
         self.assertEqual(approved["summary_state"]["approved_scope"]["note"], "LGTM")
         self.api("PATCH", f"topics/{topic_id}", {"phase": "debate"})
+        auto_msg = self.api("POST", "messages", {"topic_id": topic_id, "content": "继续聊聊落地细节", "auto_continue": True})
+        self.assertEqual(auto_msg["loop"]["action"], "started")
+        self.api("POST", f"turns/{auto_msg['loop']['turn_id']}/cancel")
         turn = self.api("POST", "turns", {"assignee": "chatgpt", "focus_instruction": "As needed", "auto_dispatch": True})
         turn_id = turn["turn_id"]
         self.assertTrue(self.api("POST", f"turns/{turn_id}/nudge")["nudge_pending"])

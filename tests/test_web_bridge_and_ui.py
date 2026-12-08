@@ -89,10 +89,10 @@ class ConsoleServingTests(unittest.TestCase):
             pages.append(body.decode("utf-8"))
         self.assertEqual(pages[0], pages[1])
         self.assertNotIn(self.token, pages[0])
-        for title in ("连接解锁", "清除令牌", "暂停房间", "锁定前提并进入交锋（开启自动流转）", "手动补录草稿",
-                      "手动派发下一回合", "发进公共讨论（ChatGPT 与 Gemini 可见）", "仅发给指挥官（Meta，不进公开流）",
-                      "保留的分歧", "等待你确认执行范围"):
+        for title in ("连接解锁令牌", "清除令牌", "暂停房间", "新建讨论话题", "保存前提",
+                      "仅私下发给主持人", "保留的分歧", "批准执行范围"):
             self.assertIn(title, pages[0])
+        self.assertNotIn("手动派发下一回合", pages[0])
         markup = ConsoleMarkup()
         markup.feed(pages[0])
         self.assertEqual(markup.external_resources, [])

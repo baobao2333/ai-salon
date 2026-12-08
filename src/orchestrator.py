@@ -43,6 +43,33 @@ class Orchestrator:
         # The supervisor, foreground runner and manual tick share this lock. SQLite keeps its own locks.
         self._loop_lock = store.path.with_suffix(".loop.lock")
 
+    def continue_after_human_message(self, topic_id=None):
+        """Naturally resume multi-AI discussion when the user posts a public message."""
+        with self._loop_lock.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = self.store.snapshot_state(topic_id)
+            topic = state["topic"]
+            topic_id = topic["topic_id"]
+            if state["room"]["paused"] or topic["status"] != "active" or topic["phase"] == "closed":
+                return {"action": "idle", "reason": "room_or_topic_closed"}
+            if state["room"]["current_topic"]["topic_id"] != topic_id:
+                return {"action": "idle", "reason": "not_active_topic"}
+            inflight = [turn for turn in state["turns"] if turn["status"] in IN_FLIGHT]
+            if inflight:
+                return {"action": "already_running", "topic_id": topic_id, "turn_id": inflight[0]["turn_id"]}
+            turns = state["turns"]
+            published = [t for t in turns if t["status"] == "published"]
+            last_seat = published[-1]["assignee"] if published else None
+            next_seat = "gemini" if last_seat == "chatgpt" else "chatgpt"
+            auto_updates = {"auto_loop": True}
+            if len(published) >= topic["auto_config"]["max_rounds"]:
+                auto_updates["max_rounds"] = len(published) + 2
+            phase_update = "debate" if topic["phase"] in ("framing", "awaiting_approval") else None
+            self.store.update_topic(topic_id, auto_config=auto_updates, phase=phase_update)
+            focus = "结合讨论记录和用户刚发的最新消息，直接回应具体问题并推进讨论，避免泛泛而谈。"
+            turn = self.store.create_turn(next_seat, focus, topic_id=topic_id)
+            return {"action": "started", "topic_id": topic_id, "turn_id": turn["turn_id"], "assignee": next_seat}
+
     def start_loop(self, topic_id=None, *, first_seat="chatgpt", focus_instruction=None, cited_seqs=None):
         with self._loop_lock.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

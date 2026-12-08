@@ -10,7 +10,7 @@ import re
 from urllib.parse import parse_qs, unquote
 import uuid
 
-from console_ui import CONSOLE_HTML
+from console_ui import load_console_html
 from orchestrator import Orchestrator
 from salon_store import SalonError, encode
 
@@ -45,9 +45,12 @@ class AdminServer(ThreadingHTTPServer):
         return state
 
     def post_message(self, content, author="human", reply_seq=None, request_id=None, *,
-                     topic_id=None, channel="public", structured=None):
-        return self.store.post(author, content, reply_seq, str(uuid.uuid4()) if request_id is None else request_id,
-                               topic_id=topic_id, channel=channel, structured=structured)
+                     topic_id=None, channel="public", structured=None, auto_continue=False):
+        message = self.store.post(author, content, reply_seq, str(uuid.uuid4()) if request_id is None else request_id,
+                                  topic_id=topic_id, channel=channel, structured=structured)
+        if auto_continue and channel == "public" and author == "human":
+            message["loop"] = Orchestrator(self.store).continue_after_human_message(message["topic_id"])
+        return message
 
     def capture(self, seat, turn_id, dispatch_nonce, content, structured=None, manual=False):
         if self.mcp_write_enabled and not manual:
@@ -134,7 +137,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
 
     def respond_console(self):
-        payload = CONSOLE_HTML.encode("utf-8")
+        payload = load_console_html().encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))

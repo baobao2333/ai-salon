@@ -1,0 +1,702 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 沙龙</title>
+<style>
+:root{color-scheme:light;font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;
+  --bg:#f8f7f4;--panel:#ffffff;--side:#1e2623;--side-hover:#2a3531;--side-active:#31594a;--side-text:#e5ece8;
+  --side-muted:#9eb2a8;--line:#e4e7e4;--ink:#1b2622;--muted:#5f7068;--accent:#1f684e;--accent-soft:#e8f3ee;
+  --warn-bg:#fff6e6;--warn-line:#f0c478;--warn-ink:#7d4700;--meta-bg:#faf5e8;--meta-line:#e8d3a1;--ok:#229a5e}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink)}
+button,input,textarea,select{font:inherit;color:inherit}
+button{cursor:pointer;border:1px solid var(--line);background:var(--panel);border-radius:.45rem;padding:.38rem .72rem}
+button:hover:not(:disabled){background:#f2f4f2}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button.primary:hover:not(:disabled){background:#18553f}
+button.ghost{border-color:transparent;background:transparent;color:var(--muted);padding:.22rem .45rem;font-size:.82rem}
+button.ghost:hover:not(:disabled){background:#eef1ef;color:var(--ink)}
+input,textarea,select{width:100%;border:1px solid var(--line);border-radius:.45rem;padding:.45rem .6rem;background:#fff}
+textarea{resize:vertical}
+.unlock-wrap{min-height:100%;display:grid;place-items:center;padding:1.5rem}
+.unlock-card{width:min(420px,100%);background:var(--panel);border:1px solid var(--line);border-radius:.85rem;padding:1.5rem;
+  display:grid;gap:.85rem;box-shadow:0 8px 28px rgba(0,0,0,.05)}
+.unlock-card h1{margin:0;font-size:1.35rem}
+.muted{color:var(--muted);font-size:.86rem;margin:0}
+.app{display:grid;grid-template-columns:236px minmax(0,1fr) 300px;height:100vh;overflow:hidden}
+.app.drawer-closed{grid-template-columns:236px minmax(0,1fr)}
+.app.drawer-closed .drawer{display:none}
+.sidebar{background:var(--side);color:var(--side-text);display:flex;flex-direction:column;min-height:0}
+.brand{padding:.95rem 1rem .75rem;border-bottom:1px solid rgba(255,255,255,.08);display:flex;align-items:center;justify-content:space-between}
+.brand strong{font-size:1.05rem;letter-spacing:.01em}
+.side-section{padding:.75rem .7rem;display:grid;gap:.35rem}
+.side-head{display:flex;align-items:center;justify-content:space-between;padding:0 .35rem;font-size:.78rem;color:var(--side-muted);text-transform:uppercase}
+.side-head button{background:transparent;border:1px solid rgba(255,255,255,.18);color:var(--side-text);padding:.15rem .5rem;font-size:.78rem}
+.side-head button:hover:not(:disabled){background:var(--side-hover)}
+.channels{overflow:auto;flex:1;padding:0 .7rem .75rem;display:flex;flex-direction:column;gap:.2rem}
+.channel{width:100%;text-align:left;background:transparent;border:none;color:var(--side-text);padding:.45rem .6rem;
+  border-radius:.42rem;display:flex;align-items:center;gap:.45rem;overflow:hidden}
+.channel:hover{background:var(--side-hover)}
+.channel.active{background:var(--side-active);font-weight:600}
+.channel span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.members{border-top:1px solid rgba(255,255,255,.08);padding:.75rem .95rem;display:grid;gap:.45rem}
+.member{display:flex;align-items:center;justify-content:space-between;font-size:.84rem;gap:.4rem}
+.member-name{display:flex;align-items:center;gap:.45rem}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:#889891;flex:none}
+.dot.ok{background:#34c77b}
+.dot.warn{background:#f0a830}
+.member-state{font-size:.76rem;color:var(--side-muted);white-space:nowrap}
+.side-foot{border-top:1px solid rgba(255,255,255,.08);padding:.65rem .95rem;display:flex;justify-content:space-between;align-items:center}
+.side-foot button{background:transparent;border:none;color:var(--side-muted);padding:.2rem .35rem;font-size:.8rem}
+.side-foot button:hover{color:#fff;background:var(--side-hover)}
+.main{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--panel)}
+.topbar{padding:.75rem 1.15rem;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:.8rem;flex:none}
+.top-left{min-width:0}
+.top-title{margin:0;font-size:1.05rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top-goal{margin:.12rem 0 0;font-size:.82rem;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top-right{display:flex;align-items:center;gap:.5rem;flex:none}
+.pill{display:inline-flex;align-items:center;gap:.35rem;font-size:.8rem;padding:.2rem .58rem;border-radius:999px;
+  background:var(--accent-soft);color:var(--accent);font-weight:500;white-space:nowrap}
+.pill.warn{background:var(--warn-bg);color:var(--warn-ink)}
+.toast{margin:.5rem 1.15rem 0;padding:.45rem .75rem;border-radius:.45rem;font-size:.84rem;background:var(--accent-soft);color:var(--accent)}
+.toast.warn{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-line)}
+.stream{flex:1;overflow:auto;padding:1rem 1.25rem;display:flex;flex-direction:column;gap:.9rem}
+.msg{display:grid;grid-template-columns:34px minmax(0,1fr);gap:.65rem;align-items:start}
+.avatar{width:34px;height:34px;border-radius:.55rem;display:grid;place-items:center;font-weight:700;font-size:.82rem;color:#fff;flex:none}
+.avatar.human{background:#2d5a7b}
+.avatar.chatgpt{background:#198766}
+.avatar.gemini{background:#5261c4}
+.avatar.moderator{background:#7b6032}
+.msg-head{display:flex;align-items:baseline;gap:.5rem;flex-wrap:wrap}
+.msg-head strong{font-size:.9rem}
+.msg-head time{font-size:.76rem;color:var(--muted)}
+.msg-actions{margin-left:auto;opacity:0;display:flex;gap:.2rem}
+.msg:hover .msg-actions,.msg:focus-within .msg-actions{opacity:1}
+.msg-body{margin:.2rem 0 0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6}
+.msg.meta-note{background:var(--meta-bg);border:1px solid var(--meta-line);border-radius:.6rem;padding:.6rem .75rem}
+.activity{display:flex;align-items:center;gap:.55rem;padding:.55rem .8rem;border-radius:.6rem;background:#f3f6f4;color:var(--muted);font-size:.86rem}
+.pulse{width:8px;height:8px;border-radius:50%;background:var(--accent);animation:blink 1.2s infinite ease-in-out}
+@keyframes blink{0%,100%{opacity:.25}50%{opacity:1}}
+.card-inline{border:1px solid var(--line);border-radius:.65rem;padding:.85rem 1rem;background:#fbfcfa;display:grid;gap:.6rem}
+.card-inline.warn{background:var(--warn-bg);border-color:var(--warn-line)}
+.card-inline h3{margin:0;font-size:.95rem}
+.card-inline ul{margin:.2rem 0;padding-left:1.2rem}
+.card-inline li{margin:.15rem 0}
+.empty{margin:auto;text-align:center;max-width:380px;display:grid;gap:.65rem;color:var(--muted)}
+.composer{border-top:1px solid var(--line);padding:.75rem 1.15rem .9rem;background:#fcfcfb;flex:none}
+.composer-box{border:1px solid var(--line);border-radius:.65rem;background:#fff;padding:.45rem .65rem;display:grid;gap:.45rem}
+.composer-box.meta-mode{background:var(--meta-bg);border-color:var(--meta-line)}
+.composer-box textarea{border:none;padding:.2rem 0;min-height:2.4rem;max-height:10rem;outline:none;background:transparent}
+.composer-bar{display:flex;align-items:center;justify-content:space-between;gap:.6rem;flex-wrap:wrap}
+.mode-toggle{display:inline-flex;align-items:center;gap:.35rem;font-size:.82rem;color:var(--muted);cursor:pointer;user-select:none}
+.mode-toggle input{width:auto;margin:0}
+.drawer{border-left:1px solid var(--line);background:#fafaf8;display:flex;flex-direction:column;min-height:0;overflow:auto;padding:.9rem}
+.drawer-sec{padding-bottom:.85rem;margin-bottom:.85rem;border-bottom:1px solid var(--line);display:grid;gap:.45rem}
+.drawer-sec:last-child{border-bottom:none;margin-bottom:0}
+.drawer h3{margin:0;font-size:.86rem;color:var(--muted)}
+.drawer ul{margin:0;padding-left:1.1rem;font-size:.86rem}
+.drawer li{margin:.22rem 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.disagree{border-left:3px solid #d4891a;padding-left:.6rem}
+.row{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+dialog{border:1px solid var(--line);border-radius:.75rem;padding:1.2rem;width:min(460px,92vw);box-shadow:0 16px 40px rgba(0,0,0,.15)}
+dialog::backdrop{background:rgba(15,24,20,.42)}
+dialog h2{margin:0 0 .6rem;font-size:1.05rem}
+.stack{display:grid;gap:.6rem}
+label{display:grid;gap:.25rem;font-size:.84rem;color:var(--muted)}
+details summary{cursor:pointer;font-size:.82rem;color:var(--muted)}
+[hidden]{display:none !important}
+@media(max-width:980px){.app{grid-template-columns:200px minmax(0,1fr)}.drawer{display:none}}
+@media(max-width:680px){.app{grid-template-columns:1fr}.sidebar{display:none}}
+</style>
+</head>
+<body>
+<div id="unlock-view" class="unlock-wrap">
+  <form id="unlock-form" class="unlock-card">
+    <h1>AI 沙龙</h1>
+    <p class="muted">本机控制台仅监听回环地址。运行 <code>./salon admin-token</code> 获取令牌后粘贴到下方。</p>
+    <label>连接解锁令牌<input id="token-input" type="password" autocomplete="off" placeholder="粘贴 admin-token" required></label>
+    <p id="unlock-error" class="muted" hidden></p>
+    <div class="row"><button class="primary">进入讨论室</button></div>
+  </form>
+</div>
+
+<div id="app" class="app" hidden>
+  <aside class="sidebar">
+    <div class="brand"><strong>AI 沙龙</strong></div>
+    <div class="side-section">
+      <div class="side-head"><span>话题</span><button id="open-new-topic" type="button">+ 新话题</button></div>
+    </div>
+    <nav id="channels" class="channels" aria-label="话题列表"></nav>
+    <div class="members">
+      <div class="side-head"><span>讨论成员</span></div>
+      <div id="member-list" class="stack"></div>
+    </div>
+    <div class="side-foot">
+      <span id="conn-dot" class="member-state">已连接</span>
+      <button id="clear-token" type="button">清除令牌</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="top-left">
+        <h1 id="topic-title" class="top-title"></h1>
+        <p id="topic-goal" class="top-goal"></p>
+      </div>
+      <div class="top-right">
+        <span id="progress-pill" class="pill"></span>
+        <button id="primary-action" type="button" class="primary" hidden></button>
+        <button id="pause-btn" type="button">暂停房间</button>
+        <button id="toggle-drawer" type="button">话题信息</button>
+      </div>
+    </header>
+    <div id="toast" class="toast" hidden></div>
+
+    <section id="stream" class="stream" aria-label="讨论对话"></section>
+
+    <footer class="composer">
+      <form id="composer-form" class="composer-box">
+        <textarea id="composer-input" maxlength="30000" placeholder="直接发消息参与讨论（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="composer-bar">
+          <label class="mode-toggle">
+            <input id="meta-toggle" type="checkbox">
+            <span>仅私下发给主持人（不让 ChatGPT 与 Gemini 看到）</span>
+          </label>
+          <button id="send-btn" class="primary">发送</button>
+        </div>
+      </form>
+    </footer>
+  </main>
+
+  <aside class="drawer" aria-label="话题信息与整理">
+    <div class="drawer-sec">
+      <h3>讨论前提</h3>
+      <form id="premises-form" class="stack">
+        <textarea id="premises-input" rows="4" placeholder="每行一条前提或边界约束"></textarea>
+        <div class="row">
+          <button type="submit">保存前提</button>
+          <span id="round-meta" class="muted"></span>
+        </div>
+      </form>
+    </div>
+    <div class="drawer-sec">
+      <h3>已达成共识</h3>
+      <ul id="consensus-list"></ul>
+    </div>
+    <div class="drawer-sec disagree">
+      <h3>保留的分歧</h3>
+      <ul id="disagreements-list"></ul>
+    </div>
+    <div class="drawer-sec">
+      <h3>待解问题</h3>
+      <ul id="questions-list"></ul>
+    </div>
+    <div id="meta-drawer" class="drawer-sec" hidden>
+      <h3>给主持人的私下提醒</h3>
+      <ul id="meta-list"></ul>
+    </div>
+  </aside>
+</div>
+
+<dialog id="new-topic-dialog">
+  <form id="new-topic-form" class="stack">
+    <h2>新建讨论话题</h2>
+    <label>标题<input id="nt-title" maxlength="200" placeholder="例如：2027 就业优先战略如何落地" required></label>
+    <label>想聊清楚的问题<textarea id="nt-goal" rows="2" placeholder="说明本次讨论的核心问题" required></textarea></label>
+    <label>锁定前提（每行一条，可选）<textarea id="nt-premises" rows="3" placeholder="例如：聚焦未来 12-36 个月可执行政策"></textarea></label>
+    <div class="row">
+      <label style="flex:1">最多交流轮数<input id="nt-rounds" type="number" min="2" max="20" value="6" required></label>
+      <label style="flex:1">单次字数建议<input id="nt-chars" type="number" min="300" max="8000" value="1500" required></label>
+    </div>
+    <div class="row" style="justify-content:flex-end">
+      <button id="cancel-new-topic" type="button">取消</button>
+      <button class="primary">创建并切换</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="replace-dialog">
+  <form id="replace-form" class="stack">
+    <h2>修改这条发言</h2>
+    <label>替换内容<textarea id="replace-input" rows="5" maxlength="30000" required></textarea></label>
+    <div class="row" style="justify-content:flex-end">
+      <button id="cancel-replace" type="button">取消</button>
+      <button class="primary">保存替换</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const tokenKey = 'salon-admin-token';
+const names = { human: '你', chatgpt: 'ChatGPT', gemini: 'Gemini', moderator: '主持人' };
+const initials = { human: '你', chatgpt: 'GP', gemini: 'Ge', moderator: '主' };
+const inFlight = new Set(['queued', 'dispatched', 'read_acked', 'draft_received']);
+const fmt = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const timeText = iso => fmt.format(new Date(iso));
+const cleanText = text => String(text ?? '').replace(/^\[TURN-\d{2}-[0-9A-F]{4}\]\s*\r?\n?/, '');
+const linesOf = text => text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+const el = (tag, text = '', cls = '') => {
+  const n = document.createElement(tag);
+  if (text) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+};
+
+let session;
+let state;
+let pollTimer;
+let working = false;
+let toastTimer;
+let premisesDirty = false;
+let lastTopicId = null;
+let lastStreamSig = '';
+let draftText = '';
+let draftReqId = null;
+let replaceSeq = null;
+
+class ConsoleError extends Error {}
+
+function showToast(text, warn = false) {
+  clearTimeout(toastTimer);
+  const box = $('toast');
+  box.textContent = text;
+  box.classList.toggle('warn', warn);
+  box.hidden = !text;
+  if (text && !warn) toastTimer = setTimeout(() => { box.hidden = true; }, 3200);
+}
+
+function lock(msg = '') {
+  clearTimeout(pollTimer);
+  session?.controller.abort();
+  session = undefined;
+  state = undefined;
+  $('app').hidden = true;
+  $('unlock-view').hidden = false;
+  $('unlock-error').textContent = msg;
+  $('unlock-error').hidden = !msg;
+}
+
+async function api(current, method, path, data) {
+  const headers = { Authorization: `Bearer ${current.token}` };
+  if (data !== undefined) headers['Content-Type'] = 'application/json';
+  let response, result;
+  try {
+    response = await fetch(`/api/${path}`, {
+      method, headers, body: data === undefined ? undefined : JSON.stringify(data),
+      redirect: 'error', referrerPolicy: 'same-origin',
+      signal: AbortSignal.any([current.controller.signal, AbortSignal.timeout(8000)]),
+    });
+    result = await response.json();
+  } catch (error) {
+    if (error.name === 'AbortError') throw new ConsoleError('连接已中断');
+    if (error.name === 'TimeoutError') throw new ConsoleError('本机服务响应超时');
+    if (error instanceof TypeError) throw new ConsoleError('无法连接本机服务');
+    throw new ConsoleError('本机服务返回异常');
+  }
+  if (response.status === 401) {
+    if (session === current) lock('令牌无效或已过期，请重新粘贴。');
+    throw new ConsoleError('未授权');
+  }
+  if (!response.ok) throw new ConsoleError(result?.error || `请求失败 (${response.status})`);
+  return result;
+}
+
+async function runAction(fn, okText = '') {
+  const current = session;
+  if (!current || working) return;
+  working = true;
+  clearTimeout(pollTimer);
+  try {
+    await fn((method, path, data) => api(current, method, path, data));
+    if (okText) showToast(okText, false);
+    if (session === current) await refresh(current);
+  } catch (error) {
+    if (session === current) showToast(error instanceof ConsoleError ? error.message : String(error), true);
+  } finally {
+    working = false;
+    if (session === current) pollTimer = setTimeout(() => void refresh(current), 2500);
+  }
+}
+
+async function refresh(current) {
+  if (session !== current) return;
+  try {
+    const next = await api(current, 'GET', 'state');
+    if (session !== current) return;
+    state = next;
+    $('conn-dot').textContent = '已连接';
+    render();
+  } catch (error) {
+    if (session === current) $('conn-dot').textContent = '连接异常';
+  }
+  if (session === current && !working) pollTimer = setTimeout(() => void refresh(current), 2500);
+}
+
+function unlock(token) {
+  clearTimeout(pollTimer);
+  session?.controller.abort();
+  const current = { token, controller: new AbortController() };
+  session = current;
+  $('unlock-view').hidden = true;
+  $('app').hidden = false;
+  void refresh(current);
+}
+
+function seatLabel(seat, binding, topicId) {
+  if (!binding || binding.tab_id == null) return { ok: false, text: '未绑定' };
+  if (binding.topic_id !== topicId) return { ok: false, text: '待切到本话题' };
+  return binding.health_ok ? { ok: true, text: '在线' } : { ok: false, text: '需检查' };
+}
+
+function render() {
+  if (!state) return;
+  const { room, topic, topics, turns, seat_bindings, public_messages, meta_messages } = state;
+  const topicChanged = lastTopicId !== topic.topic_id;
+  if (topicChanged) {
+    lastTopicId = topic.topic_id;
+    premisesDirty = false;
+  }
+
+  // Sidebar channels
+  $('channels').replaceChildren(...topics.map(item => {
+    const btn = el('button', '', item.topic_id === topic.topic_id ? 'channel active' : 'channel');
+    btn.type = 'button';
+    btn.append(el('span', `# ${item.title}`));
+    btn.onclick = () => {
+      if (item.topic_id === topic.topic_id) return;
+      void runAction(send => send('POST', `topics/${encodeURIComponent(item.topic_id)}/activate`, { cancel_inflight: true }), '已切换话题');
+    };
+    return btn;
+  }));
+
+  // Sidebar members
+  $('member-list').replaceChildren(...['chatgpt', 'gemini'].map(seat => {
+    const binding = seat_bindings.find(b => b.seat === seat);
+    const info = seatLabel(seat, binding, topic.topic_id);
+    const row = el('div', '', 'member');
+    const left = el('span', '', 'member-name');
+    left.append(el('span', '', `dot ${info.ok ? 'ok' : 'warn'}`), el('span', names[seat]));
+    row.append(left, el('span', info.text, 'member-state'));
+    if (binding?.health_detail) row.title = binding.health_detail;
+    return row;
+  }));
+
+  // Header & progress
+  $('topic-title').textContent = `# ${topic.title}`;
+  $('topic-goal').textContent = topic.goal;
+  const publishedCount = turns.filter(t => t.status === 'published').length;
+  const maxRounds = topic.auto_config.max_rounds;
+  const activeTurn = turns.find(t => inFlight.has(t.status));
+  const latestTurn = turns.at(-1);
+  const halted = !activeTurn && latestTurn && (latestTurn.status === 'needs_human' || latestTurn.status === 'timed_out');
+
+  const pill = $('progress-pill');
+  pill.classList.remove('warn');
+  if (room.paused) {
+    pill.textContent = '已暂停';
+    pill.classList.add('warn');
+  } else if (halted) {
+    pill.textContent = `${names[latestTurn.assignee]} 需看一下`;
+    pill.classList.add('warn');
+  } else if (activeTurn) {
+    pill.textContent = `讨论中 · ${publishedCount}/${maxRounds}`;
+  } else if (topic.phase === 'awaiting_approval') {
+    pill.textContent = `已收敛 · ${publishedCount}/${maxRounds}`;
+  } else if (topic.phase === 'closed') {
+    pill.textContent = '已确认结束';
+  } else {
+    pill.textContent = `准备就绪 · ${publishedCount}/${maxRounds}`;
+  }
+
+  $('pause-btn').textContent = room.paused ? '继续讨论' : '暂停房间';
+  const primary = $('primary-action');
+  if (!room.paused && !activeTurn && topic.phase !== 'closed') {
+    primary.hidden = false;
+    primary.textContent = halted ? '重试继续' : publishedCount > 0 ? '继续下一轮' : '开始讨论';
+  } else {
+    primary.hidden = true;
+  }
+
+  // Right drawer
+  if (!premisesDirty) $('premises-input').value = topic.premises.join('\n');
+  $('round-meta').textContent = `上限 ${maxRounds} 轮`;
+  const summary = topic.summary_state;
+  const fillList = (id, items) => $(id).replaceChildren(
+    ...(items?.length ? items.map(t => el('li', typeof t === 'string' ? t : JSON.stringify(t))) : [el('li', '暂无', 'muted')])
+  );
+  fillList('consensus-list', summary.consensus);
+  fillList('disagreements-list', summary.disagreements);
+  fillList('questions-list', summary.open_questions);
+  const activeMeta = meta_messages.filter(m => m.visibility === 'active');
+  $('meta-drawer').hidden = activeMeta.length === 0;
+  fillList('meta-list', activeMeta.map(m => `${timeText(m.created_at)} · ${m.content}`));
+
+  // Stream rendering (preserve scroll when reading history, stick to bottom otherwise)
+  const activePublic = public_messages.filter(m => m.visibility === 'active' && m.client_request_id !== 'p0-seed');
+  const sig = JSON.stringify([
+    topic.topic_id, topic.phase, room.paused,
+    activePublic.map(m => [m.seq, m.content.length]),
+    activeTurn ? [activeTurn.turn_id, activeTurn.status, activeTurn.read_at, activeTurn.nudge_count] : null,
+    halted ? [latestTurn.turn_id, latestTurn.status, latestTurn.needs_human_reason] : null,
+    summary.final_brief ? 1 : 0, summary.approved_scope?.approved_at ?? null,
+  ]);
+  if (sig === lastStreamSig) return;
+  const stream = $('stream');
+  const nearBottom = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
+  lastStreamSig = sig;
+  const nodes = [];
+
+  if (!activePublic.length && !activeTurn && !halted) {
+    const empty = el('div', '', 'empty');
+    empty.append(
+      el('strong', `开始讨论「${topic.title}」`),
+      el('p', '直接点击右上角「开始讨论」，或者在下方输入框发第一句话，ChatGPT 和 Gemini 会自动互相查看对方发言并推进到收敛。'),
+    );
+    nodes.push(empty);
+  }
+
+  for (const m of activePublic) {
+    const row = el('article', '', 'msg');
+    row.append(el('div', initials[m.author] || 'AI', `avatar ${m.author}`));
+    const right = el('div');
+    const head = el('div', '', 'msg-head');
+    head.append(el('strong', names[m.author] || m.author), el('time', timeText(m.created_at)));
+    const acts = el('div', '', 'msg-actions');
+    const editBtn = el('button', '修改', 'ghost');
+    editBtn.type = 'button';
+    editBtn.onclick = () => {
+      replaceSeq = m.seq;
+      $('replace-input').value = cleanText(m.content);
+      $('replace-dialog').showModal();
+    };
+    const delBtn = el('button', '撤回', 'ghost');
+    delBtn.type = 'button';
+    delBtn.onclick = () => {
+      if (confirm('撤回这条发言？')) void runAction(send => send('POST', `messages/${m.seq}/retract`), '已撤回');
+    };
+    acts.append(editBtn, delBtn);
+    head.append(acts);
+    right.append(head, el('p', cleanText(m.content), 'msg-body'));
+    row.append(right);
+    nodes.push(row);
+  }
+
+  // Live typing / activity indicator
+  if (activeTurn && !room.paused) {
+    const who = names[activeTurn.assignee];
+    let text = `${who} 准备发言…`;
+    if (activeTurn.status === 'dispatched') text = `已通知 ${who}，正在读取上下文…`;
+    else if (activeTurn.status === 'read_acked') text = `${who} 已看到最新发言，正在思考并输入…`;
+    else if (activeTurn.status === 'draft_received') text = `主持人正在整理 ${who} 的发言并衔接下一位…`;
+    const bar = el('div', '', 'activity');
+    bar.append(el('span', '', 'pulse'), el('span', text));
+    nodes.push(bar);
+  }
+
+  // Inline alert only when stuck
+  if (halted) {
+    const card = el('div', '', 'card-inline warn');
+    const who = names[latestTurn.assignee];
+    card.append(
+      el('h3', `${who} 网页暂时卡住了`),
+      el('p', latestTurn.needs_human_reason || '等待回复超时，请切换过去看一眼网页状态。', 'muted'),
+    );
+    const actions = el('div', '', 'row');
+    const retry = el('button', '处理好了，重试继续', 'primary');
+    retry.type = 'button';
+    retry.onclick = () => void runAction(send => send('POST', 'loop/start', { topic_id: topic.topic_id, first_seat: latestTurn.assignee }), '已重新唤醒继续讨论');
+    actions.append(retry);
+    card.append(actions);
+    if (latestTurn.read_at) {
+      const details = el('details');
+      details.append(el('summary', '或者手动把网页里的回复粘贴进来'));
+      const form = el('form', '', 'stack');
+      const ta = el('textarea');
+      ta.rows = 3;
+      ta.placeholder = '粘贴该条回复正文';
+      const sub = el('button', '补录并继续');
+      form.append(ta, sub);
+      form.onsubmit = e => {
+        e.preventDefault();
+        if (!ta.value.trim()) return;
+        void runAction(send => send('POST', 'bridge/capture', {
+          seat: latestTurn.assignee, turn_id: latestTurn.turn_id, dispatch_nonce: latestTurn.dispatch_nonce,
+          content: `${latestTurn.turn_tag}\n${ta.value.trim()}`, manual: true,
+        }), '已补录回复');
+      };
+      details.append(form);
+      card.append(details);
+    }
+    nodes.push(card);
+  }
+
+  // Convergence brief & approval card
+  if (summary.final_brief) {
+    const brief = summary.final_brief;
+    const card = el('div', '', 'card-inline');
+    card.append(el('h3', topic.phase === 'awaiting_approval' ? '讨论已收敛 · 等待你确认执行范围' : '讨论结论简报'));
+    if (brief.summary) card.append(el('p', brief.summary, 'msg-body'));
+    const addBlock = (title, items) => {
+      if (!items?.length) return;
+      card.append(el('strong', title));
+      const ul = el('ul');
+      items.forEach(item => ul.append(el('li', item)));
+      card.append(ul);
+    };
+    addBlock('已达成共识', brief.consensus);
+    addBlock('保留的分歧', brief.preserved_disagreements);
+    addBlock('建议行动范围', brief.recommended_scope);
+    addBlock('验收标准', brief.acceptance_criteria);
+    if (summary.approved_scope) {
+      card.append(el('p', `已批准（${timeText(summary.approved_scope.approved_at)}）：${summary.approved_scope.note || '按上述范围执行'}`, 'pill'));
+    } else if (topic.phase === 'awaiting_approval') {
+      const aForm = el('form', '', 'row');
+      const note = el('input');
+      note.placeholder = '批准备注（可选）；或者直接在底部输入框继续追问';
+      note.style.flex = '1';
+      const okBtn = el('button', '批准执行范围', 'primary');
+      aForm.append(note, okBtn);
+      aForm.onsubmit = e => {
+        e.preventDefault();
+        void runAction(send => send('POST', `topics/${encodeURIComponent(topic.topic_id)}/approve`, { note: note.value.trim() }), '已批准执行范围');
+      };
+      card.append(aForm);
+    }
+    nodes.push(card);
+  }
+
+  stream.replaceChildren(...nodes);
+  if (nearBottom || topicChanged) stream.scrollTop = stream.scrollHeight;
+}
+
+$('unlock-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const token = $('token-input').value.trim();
+  if (!/^[A-Za-z0-9_-]+$/.test(token)) {
+    $('unlock-error').textContent = '请粘贴有效的管理令牌。';
+    $('unlock-error').hidden = false;
+    return;
+  }
+  localStorage.setItem(tokenKey, token);
+  $('token-input').value = '';
+  unlock(token);
+});
+
+$('clear-token').addEventListener('click', () => {
+  localStorage.removeItem(tokenKey);
+  lock('已清除本机令牌。');
+});
+
+$('pause-btn').addEventListener('click', () => {
+  if (!state) return;
+  const action = state.room.paused ? 'resume' : 'pause';
+  void runAction(send => send('POST', `room/${action}`), action === 'pause' ? '已暂停讨论' : '已恢复讨论');
+});
+
+$('primary-action').addEventListener('click', () => {
+  if (!state) return;
+  const { topic, turns } = state;
+  const latest = turns.at(-1);
+  const firstSeat = latest && (latest.status === 'needs_human' || latest.status === 'timed_out')
+    ? latest.assignee : (latest?.assignee === 'chatgpt' ? 'gemini' : 'chatgpt');
+  void runAction(async send => {
+    if (premisesDirty) {
+      await send('PATCH', `topics/${encodeURIComponent(topic.topic_id)}`, { premises: linesOf($('premises-input').value) });
+      premisesDirty = false;
+    }
+    await send('POST', 'loop/start', { topic_id: topic.topic_id, first_seat: firstSeat });
+  }, '讨论已启动');
+});
+
+$('toggle-drawer').addEventListener('click', () => $('app').classList.toggle('drawer-closed'));
+$('open-new-topic').addEventListener('click', () => $('new-topic-dialog').showModal());
+$('cancel-new-topic').addEventListener('click', () => $('new-topic-dialog').close());
+$('cancel-replace').addEventListener('click', () => $('replace-dialog').close());
+
+$('new-topic-form').addEventListener('submit', e => {
+  e.preventDefault();
+  void runAction(async send => {
+    await send('POST', 'topics', {
+      title: $('nt-title').value.trim(),
+      goal: $('nt-goal').value.trim(),
+      premises: linesOf($('nt-premises').value),
+      auto_config: { max_rounds: $('nt-rounds').valueAsNumber, max_chars: $('nt-chars').valueAsNumber },
+    });
+    $('new-topic-form').reset();
+    $('new-topic-dialog').close();
+  }, '已新建并切换到该话题');
+});
+
+$('premises-input').addEventListener('input', () => { premisesDirty = true; });
+$('premises-form').addEventListener('submit', e => {
+  e.preventDefault();
+  if (!state) return;
+  void runAction(async send => {
+    await send('PATCH', `topics/${encodeURIComponent(state.topic.topic_id)}`, { premises: linesOf($('premises-input').value) });
+    premisesDirty = false;
+  }, '已保存讨论前提');
+});
+
+$('replace-form').addEventListener('submit', e => {
+  e.preventDefault();
+  if (replaceSeq == null) return;
+  void runAction(async send => {
+    await send('POST', `messages/${replaceSeq}/supersede`, { new_content: $('replace-input').value });
+    $('replace-dialog').close();
+  }, '已更新发言');
+});
+
+$('meta-toggle').addEventListener('change', () => {
+  const isMeta = $('meta-toggle').checked;
+  $('composer-form').classList.toggle('meta-mode', isMeta);
+  $('composer-input').placeholder = isMeta
+    ? '私下提醒主持人调整方向（ChatGPT 与 Gemini 不会看到）'
+    : '直接发消息参与讨论（Enter 发送，Shift+Enter 换行）';
+  $('send-btn').textContent = isMeta ? '发给主持人' : '发送';
+});
+
+$('composer-input').addEventListener('input', () => {
+  draftText = $('composer-input').value;
+  draftReqId = null;
+});
+$('composer-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $('composer-form').requestSubmit();
+  }
+});
+
+$('composer-form').addEventListener('submit', e => {
+  e.preventDefault();
+  if (!state) return;
+  const content = $('composer-input').value.trim();
+  if (!content) return;
+  const isMeta = $('meta-toggle').checked;
+  void runAction(async send => {
+    draftReqId ??= `ui-${crypto.randomUUID()}`;
+    const reqId = draftReqId;
+    await send('POST', 'messages', {
+      topic_id: state.topic.topic_id,
+      channel: isMeta ? 'meta' : 'public',
+      content,
+      request_id: reqId,
+      auto_continue: !isMeta,
+    });
+    if ($('composer-input').value.trim() === content) {
+      $('composer-input').value = '';
+      draftText = '';
+      draftReqId = null;
+    }
+  }, isMeta ? '已私下发给主持人' : '');
+});
+
+const saved = localStorage.getItem(tokenKey);
+if (saved) unlock(saved);
+</script>
+</body>
+</html>
