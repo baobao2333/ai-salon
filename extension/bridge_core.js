@@ -6,11 +6,12 @@ export function detectSeatFromUrl(url) {
   return hostname === "gemini.google.com" ? "gemini" : null;
 }
 
-export function sameConversation(before, after, seat) {
+export function sameConversation(before, after, seat, allowMigration) {
   if (before.origin !== after.origin) return false;
   const from = before.pathname.replace(/\/$/, "");
   const to = after.pathname.replace(/\/$/, "");
   if (from === to) return true;
+  if (!allowMigration) return false;
   // The official sites assign a conversation URL when the first prompt is sent.
   return seat === "chatgpt" ? from === "" && /^\/c\/[^/]+$/.test(to)
     : from === "/app" && /^\/app\/[^/]+$/.test(to);

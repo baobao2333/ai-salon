@@ -137,9 +137,9 @@ async function pollSeat(seat, state) {
 
   const interrupted = config.inflight[seat];
   if (!run && interrupted) {
-    // A claim can outlive the worker. Do not send its trigger again.
+    // The saved ID can predate the claim. Only an already-claimed turn must not be resent.
     const turn = await api(`turns/${encodeURIComponent(interrupted)}`);
-    const abandoned = waiting.has(turn.status);
+    const abandoned = turn.status === "dispatched" || turn.status === "read_acked";
     if (abandoned) await reportIssue(seat, "网页桥接后台中断，请核对网页回复并手动处理", interrupted);
     await setInflight(seat);
     if (abandoned) return;
@@ -161,7 +161,7 @@ async function pollSeat(seat, state) {
   if (tab.status === "loading" || tab.pendingUrl) return;
   const pinned = new URL(binding.tabUrl);
   const current = new URL(tab.url);
-  if (!sameConversation(pinned, current, seat)) {
+  if (!sameConversation(pinned, current, seat, Boolean(run))) {
     const issue = "绑定标签页已切换会话，请返回原会话或重新绑定";
     if (config.lastStatus[seat]?.issue !== issue || (!run && turn)) {
       await reportIssue(seat, issue, run ? undefined : turn?.turn_id);
@@ -169,7 +169,7 @@ async function pollSeat(seat, state) {
     heartbeatAt.delete(seat);
     return;
   }
-  if (pinned.pathname !== current.pathname) {
+  if (run && pinned.pathname !== current.pathname) {
     await persist({ bindings: { ...config.bindings, [seat]: { ...binding, tabUrl: tab.url } } });
   }
   if (!sameTopic) return;
@@ -326,10 +326,14 @@ async function saveConfig(message) {
   if (!adminUrl) throw new BridgeError("管理地址必须是带端口的 http://127.0.0.1 或 http://localhost");
   if (!/^[A-Za-z0-9_-]+$/.test(adminToken)) throw new BridgeError("请填写有效的本机管理令牌");
   const endpointChanged = adminUrl !== config.adminUrl;
-  if ((endpointChanged || adminToken !== config.adminToken) && (ticking || locked.size || active.size)) {
+  if ((endpointChanged || adminToken !== config.adminToken) && (ticking || locked.size)) {
     throw new BridgeError("正在检查席位或处理回合，请稍后再更改连接设置");
   }
   const seatPrefixes = Object.fromEntries(seats.map(seat => [seat, message.seatPrefixes[seat].trim()]));
+  if (endpointChanged) {
+    active.clear();
+    heartbeatAt.clear();
+  }
   await persist({ adminUrl, adminToken, seatPrefixes,
     ...(endpointChanged ? { bindings: {}, lastStatus: {}, inflight: {} } : {}) });
   await syncClock();

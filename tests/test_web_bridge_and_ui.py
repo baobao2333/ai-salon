@@ -119,6 +119,35 @@ class ConsoleServingTests(unittest.TestCase):
         auth = {"Origin": origin, "Authorization": f"Bearer {self.token}"}
         self.assertEqual(self.request("GET", "/api/state", auth)[0], 200)
 
+    def test_console_requires_exactly_one_loopback_host_at_the_listening_port(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        alias = f"LOCALHOST:{self.server.server_port}"
+        foreign = f"example.com:{self.server.server_port}"
+        for path in ("/", "/ui"):
+            for method in ("GET", "HEAD"):
+                for allowed in (host, alias):
+                    self.assertEqual(self.request(method, path, {"Host": allowed})[0], 200)
+                for invalid in (foreign, "localhost:0", "127.0.0.1"):
+                    with self.subTest(path=path, method=method, host=invalid):
+                        status, headers, body = self.request(method, path, {"Host": invalid})
+                        self.assertEqual((status, headers["Content-Type"]), (403, "application/json"))
+                        if method == "GET":
+                            self.assertEqual(json.loads(body), {"error": "Host is not allowed."})
+                        else:
+                            self.assertEqual(body, b"")
+        for hosts in ((), (host, host), (host, foreign)):
+            with self.subTest(hosts=hosts):
+                with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as conn:
+                    conn.putrequest("GET", "/ui", skip_host=True)
+                    for value in hosts:
+                        conn.putheader("Host", value)
+                    conn.endheaders()
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 403)
+                    self.assertEqual(json.loads(response.read()), {"error": "Host is not allowed."})
+        auth = {"Host": foreign, "Authorization": f"Bearer {self.token}"}
+        self.assertEqual(self.request("GET", "/api/state", auth)[0], 200)
+
     def test_console_write_uses_same_origin_referrer_policy(self):
         status, headers, page = self.request("GET", "/ui")
         self.assertEqual(status, 200)

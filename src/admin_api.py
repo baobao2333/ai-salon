@@ -170,6 +170,9 @@ class AdminHandler(BaseHTTPRequestHandler):
         if len(origins) != 1 or (origin and origin not in self.server.origins and not EXTENSION_ORIGIN.fullmatch(origin)):
             return self.respond(403, {"error": "Origin is not allowed."})
         if console:
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) != 1 or f"http://{hosts[0].lower()}" not in self.server.origins:
+                return self.respond(403, {"error": "Host is not allowed."})
             return self.respond_console()
         if self.command == "OPTIONS" and origin:
             return self.respond(204, origin=origin)

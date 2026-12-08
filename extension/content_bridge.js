@@ -121,7 +121,7 @@
   async function dispatch(helpers, { seat, prompt, tabUrl, turn_tag, timeoutMs }, run) {
     const config = configs[seat];
     let conversation = new URL(location.href);
-    if (!helpers.sameConversation(new URL(tabUrl), conversation, seat)) {
+    if (!helpers.sameConversation(new URL(tabUrl), conversation, seat, false)) {
       return fail("网页已切换会话，未发送触发语");
     }
     const sent = await sendPrompt(helpers, config, prompt, conversation);
@@ -136,21 +136,19 @@
       if (performance.now() >= deadline) break;
       const current = new URL(location.href);
       const nodes = assistantNodes(config);
-      if (!helpers.sameConversation(conversation, current, seat) || baseline.some((node, index) => nodes[index] !== node)) {
+      if (!helpers.sameConversation(conversation, current, seat, true) || baseline.some((node, index) => nodes[index] !== node)) {
         return fail("网页会话或历史回复已变化，未采集草稿");
       }
       conversation = current;
       const isGenerating = Boolean(findVisible(config.generating));
-      if (run.nudge !== undefined) {
+      if (run.nudge !== undefined && !isGenerating) {
         const prompt = run.nudge;
         run.nudge = undefined;
-        if (!isGenerating) {
-          const nudged = await sendPrompt(helpers, config, prompt, conversation);
-          if (!nudged.ok) return nudged;
-          baseline = nudged.baseline;
-          progress = { lastText: "", stableTicks: 0 };
-          continue;
-        }
+        const nudged = await sendPrompt(helpers, config, prompt, conversation);
+        if (!nudged.ok) return nudged;
+        baseline = nudged.baseline;
+        progress = { lastText: "", stableTicks: 0 };
+        continue;
       }
       progress = helpers.evaluateCaptureProgress({ baselineCount: baseline.length,
         currentMessages: nodes.map(assistantText), isGenerating,
@@ -170,10 +168,9 @@
     }
     if (message.type === "HEALTH_CHECK") return health(helpers, seat);
     if (message.type === "NUDGE_TURN") {
-      if (active?.turnId === message.turn_id && !findVisible(configs[seat].generating)) {
-        // The capture loop alone writes the composer and advances its baseline.
-        active.nudge = message.prompt;
-      }
+      if (active?.turnId !== message.turn_id) return fail("当前网页没有匹配的进行中回合，催促未送达");
+      // The capture loop alone writes the composer and advances its baseline.
+      active.nudge = message.prompt;
       return { ok: true };
     }
     if (active) return fail("该网页仍在处理上一条触发语");

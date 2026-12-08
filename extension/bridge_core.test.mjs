@@ -20,15 +20,17 @@ test("conversation identity allows only the first assigned path on the pinned or
     ["chatgpt", "https://chatgpt.openai.com", "/", "/c"],
     ["gemini", "https://gemini.google.com", "/app/", "/app"],
   ]) {
-    const same = (before, after) => sameConversation(new URL(before, origin), new URL(after, origin), seat);
+    const same = (before, after, allowMigration) =>
+      sameConversation(new URL(before, origin), new URL(after, origin), seat, allowMigration);
     const pinned = `${path}/first`;
-    assert.equal(same(home, `${pinned}/?source=home#latest`), true);
-    assert.equal(same(`${pinned}?a=1`, `${pinned}/#latest`), true);
-    assert.equal(same(pinned, `${path}/other`), false);
-    assert.equal(same(pinned, home), false);
-    assert.equal(same(home, `${path}/first/other`), false);
-    assert.equal(same(home, `https://example.com${pinned}`), false);
-    assert.equal(same(pinned, `https://example.com${pinned}`), false);
+    assert.equal(same(home, `${pinned}/?source=home#latest`, false), false);
+    assert.equal(same(home, `${pinned}/?source=home#latest`, true), true);
+    assert.equal(same(`${pinned}?a=1`, `${pinned}/#latest`, false), true);
+    assert.equal(same(pinned, `${path}/other`, true), false);
+    assert.equal(same(pinned, home, true), false);
+    assert.equal(same(home, `${path}/first/other`, true), false);
+    assert.equal(same(home, `https://example.com${pinned}`, true), false);
+    assert.equal(same(pinned, `https://example.com${pinned}`, true), false);
   }
 });
 
@@ -129,27 +131,30 @@ function globals(t, values) {
   t.after(() => { for (const key of Object.keys(values)) delete globalThis[key]; });
 }
 
-test("worker claims and nudges the pinned run, and a restart reports instead of resending", async t => {
+test("worker pins conversations, recovers claims and isolates endpoint changes", async t => {
   const seat = "chatgpt";
-  const tab = { id: 7, url: "https://chatgpt.com/", status: "complete" };
+  const home = "https://chatgpt.com/";
+  const tab = { id: 7, url: `${home}c/unrelated`, status: "complete" };
   const queued = turn_id => ({ turn_id, assignee: seat, status: "queued", nudge_pending: false });
-  let turn = queued("first");
+  let turn = queued("unrelated-home-turn");
   const state = { topic: { topic_id: "topic" }, room: { paused: false }, turns: [turn],
     seat_bindings: [{ seat, topic_id: "topic", tab_id: tab.id }] };
   const saved = { adminUrl: "http://localhost:43210", adminToken: "fixture-token",
-    bindings: { [seat]: { tabId: tab.id, tabUrl: tab.url, topicId: "topic" } },
+    bindings: { [seat]: { tabId: tab.id, tabUrl: home, topicId: "topic" } },
     lastStatus: { [seat]: { health_ok: false, issue: "连接已断开" } } };
-  let onAlarm, badge, complete;
+  let onAlarm, onMessage, badge, complete;
   let claimAvailable = true;
   const messages = [];
-  const ignore = { addListener() {} };
+  const popup = { id: "fixture", url: "chrome-extension://fixture/popup.html" };
   globals(t, { chrome: {
-    runtime: { getManifest: () => ({ version: "0.2.0" }), onMessage: ignore, onStartup: ignore },
+    runtime: { id: popup.id, getURL: path => `chrome-extension://fixture/${path}`,
+      getManifest: () => ({ version: "0.2.0" }), onMessage: { addListener: listener => { onMessage = listener; } },
+      onStartup: { addListener() {} } },
     storage: { local: { setAccessLevel: async () => {}, get: async defaults => structuredClone({ ...defaults, ...saved }),
       set: async changes => Object.assign(saved, structuredClone(changes)) } },
-    alarms: { get: async () => ({}), onAlarm: { addListener: listener => { onAlarm = listener; } } },
+    alarms: { get: async () => ({}), clear: async () => {}, onAlarm: { addListener: listener => { onAlarm = listener; } } },
     action: { setBadgeText: async ({ text }) => { badge = text; } },
-    tabs: { get: (_id, resolve) => resolve(tab), sendMessage: (_id, message, _options, resolve) => {
+    tabs: { get: (_id, resolve) => resolve(tab), query: async () => [tab], sendMessage: (_id, message, _options, resolve) => {
       assert.equal("adminToken" in message, false);
       switch (message.type) {
         case "HEALTH_CHECK": resolve({ health_ok: true, health_detail: "网页就绪" }); break;
@@ -161,11 +166,15 @@ test("worker claims and nudges the pinned run, and a restart reports instead of 
   } });
   t.mock.method(globalThis, "setInterval", () => 1);
   t.mock.method(globalThis, "fetch", async (url, { body }) => {
-    const path = new URL(url).pathname.slice(5);
+    const { origin, pathname } = new URL(url);
+    assert.equal(origin, saved.adminUrl);
     const data = body && JSON.parse(body);
-    switch (path) {
+    switch (pathname.slice(5)) {
       case "state": return Response.json(state);
       case `turns/${turn.turn_id}`: return Response.json(turn);
+      case "bridge/bind":
+        state.seat_bindings = [data];
+        return Response.json(data);
       case "bridge/heartbeat": return Response.json({});
       case "bridge/poll": {
         assert.equal(saved.inflight[seat], turn.turn_id, "persist before requesting a claim");
@@ -184,12 +193,21 @@ test("worker claims and nudges the pinned run, and a restart reports instead of 
         turn.status = "needs_human";
         turn.needs_human_reason = data.reason;
         return Response.json(turn);
-      default: assert.fail(path);
+      default: assert.fail(pathname);
     }
   });
   const pulse = async () => { onAlarm({ name: "salon-poll" }); await drain(); };
+  const request = message => new Promise(resolve => onMessage(message, popup, resolve));
   await import("./background.js?first-worker");
   await drain();
+  assert.equal(saved.bindings[seat].tabUrl, home);
+  assert.match(turn.needs_human_reason, /切换会话/);
+  assert.deepEqual(messages, []);
+
+  tab.url = home;
+  turn = queued("first");
+  state.turns.push(turn);
+  await pulse();
   assert.deepEqual(messages.map(message => message.type), ["DISPATCH_TURN"]);
   assert.equal(saved.lastStatus[seat].issue, undefined);
   assert.equal(badge, "");
@@ -241,10 +259,42 @@ test("worker claims and nudges the pinned run, and a restart reports instead of 
   assert.equal(messages.length, 3);
   assert.deepEqual(saved.inflight, {});
   assert.equal(badge, "");
+
+  // The worker persisted the turn ID but stopped before the server processed the claim.
+  saved.inflight = { [seat]: turn.turn_id };
+  claimAvailable = true;
+  await import("./background.js?restart-before-claim");
+  await drain();
+  assert.equal(turn.status, "dispatched");
+  assert.equal(messages.length, 4);
+  assert.equal(messages.at(-1).turn_id, turn.turn_id);
+
+  const save = (adminUrl, adminToken) => request({ type: "SAVE_CONFIG", adminUrl, adminToken,
+    seatPrefixes: { chatgpt: "", gemini: "" } });
+  assert.equal((await save(saved.adminUrl, "replacement-token")).ok, true);
+  assert.equal(saved.inflight[seat], turn.turn_id);
+  const newAdminUrl = "http://localhost:43211";
+  assert.equal((await save(newAdminUrl, "new-service-token")).ok, true);
+  assert.equal(saved.adminUrl, newAdminUrl);
+  assert.deepEqual(saved.bindings, {});
+  assert.deepEqual(saved.lastStatus, {});
+  assert.deepEqual(saved.inflight, {});
+  assert.equal(badge, "");
+
+  state.topic = { topic_id: "new-topic" };
+  state.turns = [];
+  state.seat_bindings = [];
+  assert.equal((await request({ type: "BIND_CURRENT_TAB", seat })).ok, true);
+  complete({ ok: true, content: newReply });
+  await drain();
+  assert.equal(turn.status, "dispatched", "a delayed reply must not be captured by the new service");
+  assert.equal(saved.bindings[seat].topicId, "new-topic");
+  assert.deepEqual(saved.inflight, {});
 });
 
-test("the content bridge sends a same-turn nudge only when idle and advances its capture baseline", async t => {
-  const url = "https://chatgpt.com/c/pinned";
+test("content bridge pins before sending and queues a same-turn nudge until generation stops", async t => {
+  const home = "https://chatgpt.com/";
+  const pinned = `${home}c/pinned`;
   const visible = { getClientRects: () => [{}] };
   const bubble = innerText => ({ ...visible, matches: () => false, innerText });
   const messages = [bubble(previous)];
@@ -255,7 +305,7 @@ test("the content bridge sends a same-turn nudge only when idle and advances its
   let onMessage, generating = false, confirmation = false;
   globals(t, { chrome: { runtime: { id: "fixture", getURL: path => new URL(path, import.meta.url).href,
     onMessage: { addListener: listener => { onMessage = listener; } } } },
-  location: { href: url }, getComputedStyle: () => ({ visibility: "visible" }),
+  location: { href: pinned }, getComputedStyle: () => ({ visibility: "visible" }),
   HTMLTextAreaElement: class {}, InputEvent: class {},
   document: { querySelectorAll(selector) {
     if (selector === "#prompt-textarea") return [composer];
@@ -271,22 +321,28 @@ test("the content bridge sends a same-turn nudge only when idle and advances its
   await import("./content_bridge.js");
   const request = (type, turn_id, args) => new Promise(resolve => onMessage(
     { type, seat: "chatgpt", turn_id, ...args }, { id: "fixture" }, resolve));
-  const start = () => request("DISPATCH_TURN", "first", { tabUrl: url, prompt: "trigger", turn_tag: tag, timeoutMs: 170000 });
+  const start = (tabUrl = home) =>
+    request("DISPATCH_TURN", "first", { tabUrl, prompt: "trigger", turn_tag: tag, timeoutMs: 170000 });
+  const wrongPage = start();
+  await drain();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await wrongPage, { ok: false, issue: "网页已切换会话，未发送触发语" });
+
+  location.href = home;
   let finished = false;
   const capture = start().then(result => { finished = true; return result; });
   await drain();
   assert.deepEqual(sent, ["trigger"]);
-
-  // Neither a different turn nor a visible Stop control may cause a second send.
-  await request("NUDGE_TURN", "other", { prompt: "wrong turn" });
+  location.href = pinned;
+  const mismatch = { ok: false, issue: "当前网页没有匹配的进行中回合，催促未送达" };
+  assert.deepEqual(await request("NUDGE_TURN", "other", { prompt: "wrong turn" }), mismatch);
   await tick();
   generating = true;
-  await request("NUDGE_TURN", "first", { prompt: "still generating" });
-  generating = false;
+  assert.deepEqual(await request("NUDGE_TURN", "first", { prompt: "nudge" }), { ok: true });
   await tick();
   assert.deepEqual(sent, ["trigger"]);
   messages.push(bubble("截至催促前的回复"));
-  await request("NUDGE_TURN", "first", { prompt: "nudge" });
+  generating = false;
   await tick();
   assert.deepEqual(sent, ["trigger", "nudge"]);
   for (let i = 0; i < 4; i++) await tick();
@@ -295,7 +351,8 @@ test("the content bridge sends a same-turn nudge only when idle and advances its
   for (let i = 0; i < 4; i++) await tick();
   assert.deepEqual(await capture, { ok: true, content: newReply });
 
-  const blocked = start();
+  assert.deepEqual(await request("NUDGE_TURN", "first", { prompt: "late nudge" }), mismatch);
+  const blocked = start(pinned);
   await drain();
   await request("NUDGE_TURN", "first", { prompt: "must not send" });
   confirmation = true;
