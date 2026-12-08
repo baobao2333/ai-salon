@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "AI Salon Tab Bridge",
+  "version": "0.2.0",
+  "permissions": ["storage", "alarms", "tabs"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://chatgpt.com/*",
+    "https://chatgpt.openai.com/*",
+    "https://gemini.google.com/*"
+  ],
+  "background": {"service_worker": "background.js", "type": "module"},
+  "action": {"default_popup": "popup.html", "default_title": "AI Salon 席位桥接"},
+  "content_scripts": [{
+    "matches": ["https://chatgpt.com/*", "https://chatgpt.openai.com/*", "https://gemini.google.com/*"],
+    "js": ["content_bridge.js"],
+    "run_at": "document_idle"
+  }],
+  "web_accessible_resources": [{
+    "resources": ["bridge_core.js"],
+    "matches": ["https://chatgpt.com/*", "https://chatgpt.openai.com/*", "https://gemini.google.com/*"]
+  }]
+}

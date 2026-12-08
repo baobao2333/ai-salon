@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Salon 席位桥接</title>
+<style>
+:root{font:14px/1.5 system-ui,sans-serif;color:#21332b;background:#f5f3ec;color-scheme:light}
+*{box-sizing:border-box}body{width:340px;margin:0;padding:16px}h1,h2,p{margin:0}h1{color:#183e30;font-size:20px}h2{font-size:15px}
+header,p,section,details{margin-bottom:10px}.card{background:#fffefa;border:1px solid #cbd8ce;border-radius:8px;padding:10px}
+label{display:grid;gap:4px;margin:7px 0}input,button{font:inherit;border:1px solid #a0b8a8;border-radius:6px}
+input{width:100%;background:white;padding:5px 7px}button{color:#183e30;background:#eaf1eb;padding:5px 8px;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}summary{cursor:pointer}.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.badge{display:inline-block;background:#eaf1eb;border-radius:12px;padding:1px 8px;overflow-wrap:anywhere}
+.warn{color:#833621}.badge.warn{background:#f8e8d9}.small{font-size:12px;overflow-wrap:anywhere;margin:5px 0;color:#4c6056}
+#notice{min-height:1.5em;margin:0;overflow-wrap:anywhere}
+</style>
+<script src="popup.js" defer></script>
+</head>
+<body>
+<header><h1>AI Salon 席位桥接</h1><span class="badge" id="topic">未读取话题</span></header>
+<form class="card" id="config" autocomplete="off">
+  <label>本机管理地址<input id="admin-url" placeholder="http://127.0.0.1:端口" required></label>
+  <label>本机管理令牌<input id="admin-token" type="password" required></label>
+  <details><summary>可选 · 席位触发前缀</summary>
+    <label>ChatGPT<input id="chatgpt-prefix" placeholder="留空则发送原文"></label>
+    <label>Gemini<input id="gemini-prefix" placeholder="例如 @AI Salon"></label>
+  </details>
+  <div class="row"><button type="submit">保存</button><button type="button" id="test">测试连接</button></div>
+  <div class="small">测试使用已保存的地址和令牌。</div>
+</form>
+<p class="small">请为当前话题打开专用聊天页。遇到登录或工具授权提示，请在网页手动处理。</p>
+<section class="card">
+  <div class="row"><h2>ChatGPT</h2><span class="badge" id="chatgpt-health">未绑定</span></div>
+  <p class="small" id="chatgpt-info"></p>
+  <div class="row"><button type="button" id="chatgpt-bind">绑定当前页为 ChatGPT 席位</button><button type="button" id="chatgpt-unbind">解绑</button></div>
+</section>
+<section class="card">
+  <div class="row"><h2>Gemini</h2><span class="badge" id="gemini-health">未绑定</span></div>
+  <p class="small" id="gemini-info"></p>
+  <div class="row"><button type="button" id="gemini-bind">绑定当前页为 Gemini 席位</button><button type="button" id="gemini-unbind">解绑</button></div>
+</section>
+<p id="notice" role="status"></p>
+</body>
+</html>
