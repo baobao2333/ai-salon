@@ -67,7 +67,7 @@ def _payload(topic, turn, public_messages, meta_messages):
         published_count = sum(m.get("turn_id") is not None for m in public_messages)
     return {
         "topic": {**{key: topic[key] for key in ("title", "goal", "deliverable", "premises", "phase")},
-                  "max_rounds": config["max_rounds"],
+                  "max_rounds": config["max_rounds"] or None,
                   "max_chars": turn.get("max_chars", config["max_chars"]),
                   "allow_moderator_closure": config["allow_moderator_closure"],
                   "published_count": published_count},

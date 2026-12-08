@@ -62,8 +62,9 @@ class Orchestrator:
             last_seat = published[-1]["assignee"] if published else None
             next_seat = "gemini" if last_seat == "chatgpt" else "chatgpt"
             auto_updates = {"auto_loop": True}
-            if len(published) >= topic["auto_config"]["max_rounds"]:
-                auto_updates["max_rounds"] = len(published) + 2
+            max_rounds = topic["auto_config"]["max_rounds"]
+            if max_rounds > 0 and len(published) >= max_rounds:
+                auto_updates["max_rounds"] = len(published) + 6
             phase_update = "debate" if topic["phase"] in ("framing", "awaiting_approval") else None
             self.store.update_topic(topic_id, auto_config=auto_updates, phase=phase_update)
             focus = "结合讨论记录和用户刚发的最新消息，直接回应具体问题并推进讨论，避免泛泛而谈。"
@@ -218,13 +219,14 @@ class Orchestrator:
                 turn_id, summary_state={**summary, "final_brief": brief}, phase="awaiting_approval", auto_loop=False)
             return {"action": "converged", "published_seq": committed["message"]["seq"], "final_brief": brief}
         count = published_count + 1
-        if count >= config["max_rounds"]:
+        max_rounds = config["max_rounds"]
+        if max_rounds > 0 and count >= max_rounds:
             brief = synthesize_cap_brief(topic, summary, active_public + [{"seq": 0}], "已达轮次上限；保留共识与分歧。")
             committed = self.store.commit_moderator_decision(
                 turn_id, summary_state={**summary, "final_brief": brief}, phase="awaiting_approval", auto_loop=False)
             return {"action": "converged_max_rounds", "published_seq": committed["message"]["seq"], "final_brief": brief}
 
-        phase = "converge" if count >= max(2, config["max_rounds"] - 1) else "debate"
+        phase = "converge" if (max_rounds > 0 and count >= max(2, max_rounds - 1)) else "debate"
         next_turn = result["next_turn"]
         cited = [s for s in next_turn["cited_seqs"] if s in valid_seqs]
         committed = self.store.commit_moderator_decision(
@@ -237,8 +239,11 @@ class Orchestrator:
 
     def _converge_if_capped(self, state):
         topic = state["topic"]
+        max_rounds = topic["auto_config"]["max_rounds"]
+        if max_rounds <= 0:
+            return None
         published_seqs = [turn["published_seq"] for turn in state["turns"] if turn["status"] == "published"]
-        if len(published_seqs) < topic["auto_config"]["max_rounds"]:
+        if len(published_seqs) < max_rounds:
             return None
         return self._converge_at_cap(topic, max(published_seqs), topic["summary_state"], _active_public_messages(state))
 

@@ -208,7 +208,7 @@ details summary{cursor:pointer;font-size:.82rem;color:var(--muted)}
     <label>想聊清楚的问题<textarea id="nt-goal" rows="2" placeholder="说明本次讨论的核心问题" required></textarea></label>
     <label>锁定前提（每行一条，可选）<textarea id="nt-premises" rows="3" placeholder="例如：聚焦未来 12-36 个月可执行政策"></textarea></label>
     <div class="row">
-      <label style="flex:1">最多交流轮数<input id="nt-rounds" type="number" min="2" max="20" value="6" required></label>
+      <label style="flex:1">AI 自动互聊轮数（插话可续）<input id="nt-rounds" type="number" min="2" max="20" value="6" required></label>
       <label style="flex:1">单次字数建议<input id="nt-chars" type="number" min="300" max="8000" value="1500" required></label>
     </div>
     <div class="row" style="justify-content:flex-end">
@@ -390,7 +390,6 @@ function render() {
   $('topic-title').textContent = `# ${topic.title}`;
   $('topic-goal').textContent = topic.goal;
   const publishedCount = turns.filter(t => t.status === 'published').length;
-  const maxRounds = topic.auto_config.max_rounds;
   const activeTurn = turns.find(t => inFlight.has(t.status));
   const latestTurn = turns.at(-1);
   const halted = !activeTurn && latestTurn && (latestTurn.status === 'needs_human' || latestTurn.status === 'timed_out');
@@ -404,27 +403,28 @@ function render() {
     pill.textContent = `${names[latestTurn.assignee]} 需看一下`;
     pill.classList.add('warn');
   } else if (activeTurn) {
-    pill.textContent = `讨论中 · ${publishedCount}/${maxRounds}`;
+    pill.textContent = publishedCount > 0 ? `讨论中 · ${publishedCount} 条发言` : '讨论中';
   } else if (topic.phase === 'awaiting_approval') {
-    pill.textContent = `已收敛 · ${publishedCount}/${maxRounds}`;
+    pill.textContent = '已整理结论';
   } else if (topic.phase === 'closed') {
     pill.textContent = '已确认结束';
   } else {
-    pill.textContent = `准备就绪 · ${publishedCount}/${maxRounds}`;
+    pill.textContent = publishedCount > 0 ? `${publishedCount} 条发言` : '准备就绪';
   }
 
   $('pause-btn').textContent = room.paused ? '继续讨论' : '暂停房间';
   const primary = $('primary-action');
   if (!room.paused && !activeTurn && topic.phase !== 'closed') {
     primary.hidden = false;
-    primary.textContent = halted ? '重试继续' : publishedCount > 0 ? '继续下一轮' : '开始讨论';
+    primary.textContent = halted ? '重试继续' : publishedCount > 0 ? '继续讨论' : '开始讨论';
   } else {
     primary.hidden = true;
   }
 
   // Right drawer
   if (!premisesDirty) $('premises-input').value = topic.premises.join('\n');
-  $('round-meta').textContent = `上限 ${maxRounds} 轮`;
+  const maxRounds = topic.auto_config.max_rounds;
+  $('round-meta').textContent = maxRounds > 0 ? `AI 自动连聊上限 ${maxRounds} 轮（随时插话续聊）` : 'AI 不限轮次';
   const summary = topic.summary_state;
   const fillList = (id, items) => $(id).replaceChildren(
     ...(items?.length ? items.map(t => el('li', typeof t === 'string' ? t : JSON.stringify(t))) : [el('li', '暂无', 'muted')])

@@ -27,8 +27,8 @@ RULES = (
     "Respond independently to specific arguments. A human chooses and publishes public messages."
 )
 AUTO_CONFIG = {
-    "max_rounds": 6, "max_chars": 1200, "read_timeout_sec": 60,
-    "reply_timeout_sec": 180, "allow_moderator_closure": True, "auto_loop": False,
+    "max_rounds": 6, "max_chars": 1500, "read_timeout_sec": 90,
+    "reply_timeout_sec": 300, "allow_moderator_closure": True, "auto_loop": False,
 }
 SUMMARY = {"consensus": [], "disagreements": [], "open_questions": [], "final_brief": None, "approved_scope": None}
 CHARTER = ("topic_id", "title", "goal", "deliverable", "premises", "phase")
@@ -297,7 +297,8 @@ class Store:
             if key in ("allow_moderator_closure", "auto_loop"):
                 require_bool(value, key)
             else:
-                require_int(value, key, high=MAX_CONTENT if key == "max_chars" else 2**31 - 1)
+                require_int(value, key, low=0 if key == "max_rounds" else 1,
+                            high=MAX_CONTENT if key == "max_chars" else 2**31 - 1)
         return {**current, **changes}
 
     @staticmethod
