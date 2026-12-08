@@ -13,12 +13,14 @@ import socket
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Thread
+from threading import Event, Thread
 import time
 from urllib.parse import urlsplit
 
 from admin_api import AdminServer
 from gateway import Gateway
+from moderator import TIMEOUT_SEC as MODERATOR_TIMEOUT_SEC
+from orchestrator import Orchestrator, positive_interval
 from salon_store import ROOT, Store
 
 RUNTIME = ROOT / "runtime"
@@ -161,6 +163,15 @@ def spawn_mcpx():
                  ["-log-level", "warn"], RUNTIME / "mcpx.log", env)
 
 
+def run_orchestrator(orchestrator, interval, stop_event):
+    while not stop_event.is_set():
+        try:
+            orchestrator.tick()
+        except Exception:
+            logging.exception("Salon orchestrator tick failed")
+        stop_event.wait(interval)
+
+
 def serve(local):
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
     with (RUNTIME / "service.lock").open("w") as lock:
@@ -175,7 +186,8 @@ def serve(local):
         server = Gateway(("127.0.0.1", gateway_port), store, RUNTIME,
                          enable_mcp_write=os.environ.get("SALON_ENABLE_MCP_WRITE") == "1")
         children = []
-        admin = admin_thread = None
+        admin = admin_thread = orchestrator_thread = None
+        stop_event = Event()
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
         audit = logging.getLogger("salon.audit")
         audit_path = RUNTIME / "audit-local.jsonl" if local else AUDIT
@@ -224,6 +236,11 @@ def serve(local):
             admin = AdminServer(int(os.environ.get("SALON_ADMIN_PORT", "0")), store, load_admin_token())
             admin_thread = Thread(target=admin.serve_forever, name="salon-admin", daemon=True)
             admin_thread.start()
+            if os.environ.get("SALON_ORCHESTRATOR") != "0":
+                interval = positive_interval(os.environ.get("SALON_ORCHESTRATOR_INTERVAL", "2.0"))
+                orchestrator_thread = Thread(target=run_orchestrator, args=(Orchestrator(store), interval, stop_event),
+                                             name="salon-orchestrator", daemon=True)
+                orchestrator_thread.start()
             dump(STATE, {
                 "pid": os.getpid(), "identity": identity(os.getpid()), "mode": "local" if local else "https",
                 "url": issuer + "/mcp", "local_url": f"http://127.0.0.1:{gateway_port}/mcp",
@@ -238,6 +255,9 @@ def serve(local):
         except KeyboardInterrupt:
             logging.info("AI Salon stopping")
         finally:
+            stop_event.set()
+            if orchestrator_thread is not None and orchestrator_thread.is_alive():
+                orchestrator_thread.join()
             if admin is not None:
                 if admin_thread is not None and admin_thread.is_alive():
                     admin.shutdown()
@@ -292,7 +312,8 @@ def main():
         elif args.action == "stop":
             if active:
                 os.kill(active["pid"], signal.SIGTERM)
-                wait_until(lambda: status() is None, 12, "Salon did not stop. See runtime/service.log.")
+                wait_until(lambda: status() is None, MODERATOR_TIMEOUT_SEC + 12,
+                           "Salon did not stop. See runtime/service.log.")
             print("AI Salon stopped.")
         elif args.action == "status":
             if active:

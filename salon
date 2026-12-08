@@ -6,6 +6,9 @@ case "${1:-}" in
     start|stop|status|access-code|admin-token|audit)
         exec python3 "$root/src/runtime.py" "$@"
         ;;
+    loop|brief)
+        exec python3 "$root/src/orchestrator.py" "$@"
+        ;;
     *)
         exec python3 "$root/src/salon_store.py" "$@"
         ;;
