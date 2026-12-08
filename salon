@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+umask 077
+case "${1:-}" in
+    start|stop|status|access-code|audit)
+        exec python3 "$root/src/runtime.py" "$@"
+        ;;
+    *)
+        exec python3 "$root/src/salon_store.py" "$@"
+        ;;
+esac
