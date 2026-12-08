@@ -12,23 +12,56 @@ import signal
 import socket
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
+from threading import Thread
 import time
+from urllib.parse import urlsplit
 
+from admin_api import AdminServer
 from gateway import Gateway
 from salon_store import ROOT, Store
 
 RUNTIME = ROOT / "runtime"
 STATE = RUNTIME / "status.json"
 CONFIG = RUNTIME / "mcpx" / "config.yaml"
+OAUTH_SECRETS = CONFIG.with_name("secrets.json")
+ADMIN_TOKEN = RUNTIME / "admin-token"
 AUDIT = RUNTIME / "audit.jsonl"
 DEFAULT_BIN = Path.home() / "Library/Application Support/ArrowMcpxSource/bin"
 TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 
 
+def atomic_write(path, text):
+    with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(text)
+            stream.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
 def dump(path, value):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    atomic_write(path, json.dumps(value, indent=2) + "\n")
+
+
+def load_oauth_secrets():
+    if OAUTH_SECRETS.exists():
+        OAUTH_SECRETS.chmod(0o600)
+        return json.loads(OAUTH_SECRETS.read_text(encoding="utf-8"))
+    value = {"password": secrets.token_urlsafe(24), "token_secret": secrets.token_hex(32)}
+    dump(OAUTH_SECRETS, value)
+    return value
+
+
+def load_admin_token():
+    if ADMIN_TOKEN.exists():
+        ADMIN_TOKEN.chmod(0o600)
+        return ADMIN_TOKEN.read_text(encoding="utf-8").strip()
+    value = secrets.token_urlsafe(32)
+    atomic_write(ADMIN_TOKEN, value + "\n")
+    return value
 
 
 def identity(pid):
@@ -77,6 +110,39 @@ def ensure_running(child, name):
         raise RuntimeError(f"{name} exited with status {child.returncode}. See runtime logs.")
 
 
+def tunnel_args(local_origin, env):
+    public_url = env.get("SALON_PUBLIC_URL")
+    token, name = env.get("SALON_TUNNEL_TOKEN"), env.get("SALON_TUNNEL_NAME")
+    common = ["tunnel", "--no-autoupdate", "--protocol", "http2"]
+    if public_url and (token or name):
+        issuer = public_url.rstrip("/")
+        url = urlsplit(issuer)
+        if (url.scheme != "https" or not url.hostname or url.username or url.password
+                or url.path or url.query or url.fragment):
+            raise RuntimeError("SALON_PUBLIC_URL must be an HTTPS origin.")
+        return common + ["run", *(["--token", token] if token else ["--url", local_origin, name])], issuer
+    return common + ["--url", local_origin, "--metrics", "127.0.0.1:0"], None
+
+
+def start_tunnel(local_origin, children):
+    log = RUNTIME / "tunnel.log"
+    args, issuer = tunnel_args(local_origin, os.environ)
+    tunnel = spawn(Path(os.environ.get("SALON_CLOUDFLARED_BIN", DEFAULT_BIN / "cloudflared")), args, log)
+    children.append(tunnel)
+
+    def registered():
+        ensure_running(tunnel, "Cloudflare tunnel")
+        content = log.read_text(encoding="utf-8", errors="replace")
+        if "Registered tunnel connection" in content:
+            if issuer is not None:
+                return issuer
+            match = TUNNEL_URL.search(content)
+            if match:
+                return match.group()
+
+    return wait_until(registered, 42, "Tunnel did not register. See runtime/tunnel.log.")
+
+
 def serve(local):
     RUNTIME.mkdir(mode=0o700, exist_ok=True)
     with (RUNTIME / "service.lock").open("w") as lock:
@@ -87,8 +153,12 @@ def serve(local):
         STATE.unlink(missing_ok=True)
         store = Store(ROOT / "data" / "salon.sqlite3")
         store.seed()
-        server = Gateway(("127.0.0.1", 0), store, RUNTIME)
+        # Remotely managed tunnels need a fixed origin port in their ingress configuration.
+        gateway_port = int(os.environ.get("SALON_GATEWAY_PORT", "0"))
+        server = Gateway(("127.0.0.1", gateway_port), store, RUNTIME,
+                         enable_mcp_write=os.environ.get("SALON_ENABLE_MCP_WRITE") == "1")
         children = []
+        admin = admin_thread = None
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
         audit = logging.getLogger("salon.audit")
         audit_path = RUNTIME / "audit-local.jsonl" if local else AUDIT
@@ -99,33 +169,20 @@ def serve(local):
             gateway_port = server.server_port
             issuer = f"http://127.0.0.1:{gateway_port}"
             if not local:
-                tunnel_log = RUNTIME / "tunnel.log"
-                tunnel = spawn(Path(os.environ.get("SALON_CLOUDFLARED_BIN", DEFAULT_BIN / "cloudflared")), [
-                    "tunnel", "--url", issuer, "--no-autoupdate", "--protocol", "http2",
-                    "--metrics", "127.0.0.1:0",
-                ], tunnel_log)
-                children.append(tunnel)
-
-                def public_url():
-                    ensure_running(tunnel, "Cloudflare quick tunnel")
-                    content = tunnel_log.read_text(encoding="utf-8", errors="replace")
-                    match = TUNNEL_URL.search(content)
-                    if match and "Registered tunnel connection" in content:
-                        return match.group()
-
-                issuer = wait_until(public_url, 42, "Tunnel did not register. See runtime/tunnel.log.")
+                issuer = start_tunnel(issuer, children)
 
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 upstream_port = sock.getsockname()[1]
             CONFIG.parent.mkdir(mode=0o700, exist_ok=True)
+            oauth = load_oauth_secrets()
             dump(CONFIG, {
                 "server": {
                     "host": "127.0.0.1", "port": upstream_port, "allowed_origins": [issuer],
                 },
                 "auth": {"mode": "oauth", "oauth": {
-                    "server_url": issuer, "password": secrets.token_urlsafe(24),
-                    "token_secret": secrets.token_hex(32), "token_ttl": 28800,
+                    "server_url": issuer, "password": oauth["password"],
+                    "token_secret": oauth["token_secret"], "token_ttl": 28800,
                 }},
                 "security": {
                     "commands": {"default": "deny", "deny": [".*"]},
@@ -134,7 +191,8 @@ def serve(local):
                 "workspaces": [], "terminal": {"enabled": False}, "file_watch": {"enabled": False},
                 "discovery": {"mcp": {"enabled": False}, "skills": {"enabled": False}},
             })
-            env = {key: val for key, val in os.environ.items() if not key.startswith("MCPX_")}
+            env = {key: val for key, val in os.environ.items()
+                   if not key.startswith("MCPX_") and key != "SALON_TUNNEL_TOKEN"}
             env["MCPX_HOME"] = str(CONFIG.parent)
             mcpx = spawn(Path(os.environ.get("SALON_MCPX_BIN", DEFAULT_BIN / "mcpx")),
                          ["-log-level", "warn"], RUNTIME / "mcpx.log", env)
@@ -150,9 +208,13 @@ def serve(local):
                     return False
 
             wait_until(ready, 8, "MCPX OAuth did not become ready. See runtime/mcpx.log.")
+            admin = AdminServer(int(os.environ.get("SALON_ADMIN_PORT", "0")), store, load_admin_token())
+            admin_thread = Thread(target=admin.serve_forever, name="salon-admin", daemon=True)
+            admin_thread.start()
             dump(STATE, {
                 "pid": os.getpid(), "identity": identity(os.getpid()), "mode": "local" if local else "https",
                 "url": issuer + "/mcp", "local_url": f"http://127.0.0.1:{gateway_port}/mcp",
+                "admin_url": admin.url,
             })
             logging.info("AI Salon started (%s)", "local" if local else "https")
             server.timeout = 0.5
@@ -163,6 +225,11 @@ def serve(local):
         except KeyboardInterrupt:
             logging.info("AI Salon stopping")
         finally:
+            if admin is not None:
+                if admin_thread is not None and admin_thread.is_alive():
+                    admin.shutdown()
+                    admin_thread.join()
+                admin.server_close()
             for child in reversed(children):
                 if child.poll() is None:
                     child.terminate()
@@ -182,7 +249,7 @@ def interrupt(_signum, _frame):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="AI Salon service control")
-    parser.add_argument("action", choices=["start", "supervise", "stop", "status", "audit", "access-code"])
+    parser.add_argument("action", choices=["start", "supervise", "stop", "status", "audit", "access-code", "admin-token"])
     parser.add_argument("--local", action="store_true", help="Use loopback only, without Cloudflare")
     args = parser.parse_args()
     try:
@@ -222,12 +289,15 @@ def main():
         elif args.action == "audit":
             if AUDIT.is_file():
                 print(AUDIT.read_text(encoding="utf-8"), end="")
-        elif args.action == "access-code":
+        elif args.action in ("access-code", "admin-token"):
             if not active:
                 raise RuntimeError("Start AI Salon first.")
             if not sys.stdout.isatty():
-                raise RuntimeError("Run access-code from your Terminal.")
-            print(json.loads(CONFIG.read_text())["auth"]["oauth"]["password"])
+                raise RuntimeError(f"Run {args.action} from your Terminal.")
+            if args.action == "admin-token":
+                print(ADMIN_TOKEN.read_text(encoding="utf-8").strip())
+            else:
+                print(json.loads(CONFIG.read_text())["auth"]["oauth"]["password"])
     except (OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
 
