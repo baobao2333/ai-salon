@@ -10,6 +10,7 @@ import re
 from urllib.parse import parse_qs, unquote
 import uuid
 
+from console_ui import CONSOLE_HTML
 from salon_store import SalonError, encode
 
 EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-z0-9_-]+")
@@ -116,6 +117,21 @@ class AdminHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
 
+    def respond_console(self):
+        payload = CONSOLE_HTML.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.end_headers()
+        if self.command == "GET":
+            self.wfile.write(payload)
+
     def arguments(self, query):
         if self.command in ("GET", "HEAD"):
             values = parse_qs(query, keep_blank_values=True)
@@ -146,12 +162,15 @@ class AdminHandler(BaseHTTPRequestHandler):
 
     def handle_request(self):
         path, _, query = self.path.partition("?")
-        if not path.startswith("/api/"):
+        console = self.command in ("GET", "HEAD") and path in ("/", "/ui")
+        if not console and not path.startswith("/api/"):
             return self.respond(404, {"error": "Not found."})
         origins = self.headers.get_all("Origin", [""])
         origin = origins[0]
         if len(origins) != 1 or (origin and origin not in self.server.origins and not EXTENSION_ORIGIN.fullmatch(origin)):
             return self.respond(403, {"error": "Origin is not allowed."})
+        if console:
+            return self.respond_console()
         if self.command == "OPTIONS" and origin:
             return self.respond(204, origin=origin)
         auth = self.headers.get_all("Authorization", [""])
