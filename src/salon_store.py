@@ -591,6 +591,9 @@ class Store:
                 raise SalonError("No uncollected turn matched the verification tag in the captured reply.")
             if target["read_at"] is None:
                 raise SalonError("Matched turn was never read via get_turn_packet (read_at missing).")
+            if db.execute("SELECT 1 FROM turns WHERE assignee = ? AND status = 'draft_received' AND turn_id != ?",
+                          (seat, target["turn_id"])).fetchone():
+                raise SalonError("Seat already has a captured draft awaiting review.")
             stamp = now()
             # Cancel any other stale in-flight turns on this seat so the unique index stays clean.
             db.execute(f"""UPDATE turns SET status = 'cancelled', nudge_pending = 0, updated_at = ?

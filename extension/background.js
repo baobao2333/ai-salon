@@ -262,13 +262,12 @@ async function pollSeat(seat, state) {
   // Passive zero-prompt recovery: if this seat already read a recent turn that hasn't been published yet,
   // scan the webpage for its finished reply BEFORE ever considering a new prompt.
   const recoverableStatuses = new Set(["dispatched", "read_acked", "timed_out", "needs_human"]);
-  if (!run && !state.room.mcp_write_enabled) {
-    const recoverable = state.turns
-      .filter(item => item.assignee === seat && item.read_at && recoverableStatuses.has(item.status))
-      .map(item => item.turn_tag)
-      .reverse();
-    if (recoverable.length) {
-      const scanned = await tabMessage(binding.tabId, { type: "SCAN_EXISTING_REPLY", seat, turn_tags: recoverable });
+  const hasAnyDraft = state.turns.some(item => item.status === "draft_received");
+  if (!run && !hasAnyDraft && !state.room.mcp_write_enabled) {
+    // Only consider the single latest turn for this seat so older failed turns never overwrite newer progress.
+    const latestForSeat = state.turns.findLast(item => item.assignee === seat);
+    if (latestForSeat && latestForSeat.read_at && recoverableStatuses.has(latestForSeat.status)) {
+      const scanned = await tabMessage(binding.tabId, { type: "SCAN_EXISTING_REPLY", seat, turn_tags: [latestForSeat.turn_tag] });
       if (scanned.response?.ok) {
         await api("bridge/sync-reply", { seat, topic_id: state.topic.topic_id, content: scanned.response.content, resume_loop: true });
         await setStatus(seat, { health_ok: true, health_detail: "已直接同步网页里的已有回复" });
