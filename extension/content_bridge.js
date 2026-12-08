@@ -3,12 +3,16 @@
   const core = import(chrome.runtime.getURL("bridge_core.js"));
   const configs = {
     chatgpt: {
-      composer: ["#prompt-textarea", "textarea[data-id]", 'main [contenteditable="true"]'],
-      send: ['button[data-testid="send-button"]', '#composer-submit-button[aria-label="Send prompt"]',
-        'button[aria-label="Send message"]', 'button[aria-label="发送消息"]', 'button[aria-label="发送"]'],
+      composer: ["#prompt-textarea", 'div.ProseMirror[contenteditable="true"]', "textarea[data-id]",
+        'form [contenteditable="true"]', 'main [contenteditable="true"]'],
+      send: ['button[data-testid="send-button"]',
+        '#composer-submit-button:not([data-testid="stop-button"]):not([aria-label*="Stop"]):not([aria-label*="停止"]):not([aria-label*="Voice"]):not([aria-label*="语音"]):not([aria-label*="Dictate"]):not([aria-label*="听写"])',
+        'button[aria-label*="Send prompt"]', 'button[aria-label*="发送提示"]',
+        'button[aria-label="Send message"]', 'button[aria-label="发送消息"]', 'button[aria-label="发送"]',
+        'form button[type="submit"]:not([data-testid="stop-button"]):not([aria-label*="Stop"]):not([aria-label*="停止"]):not([aria-label*="Voice"]):not([aria-label*="语音"]):not([aria-label*="Dictate"]):not([aria-label*="听写"])'],
       assistant: ['[data-message-author-role="assistant"]'],
       generating: 'button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]',
-      enter: '#prompt-textarea, textarea[data-id]',
+      enter: '#prompt-textarea, div.ProseMirror[contenteditable="true"], textarea[data-id], form [contenteditable="true"], main [contenteditable="true"]',
     },
     gemini: {
       composer: ['rich-textarea [contenteditable="true"]', 'div.ql-editor[contenteditable="true"]',
@@ -17,7 +21,7 @@
         'button[aria-label="发送消息"]', 'button[aria-label="发送"]'],
       assistant: ['model-response', 'message-content'],
       generating: 'button[aria-label*="Stop"], button[aria-label*="停止"], .stop-icon',
-      enter: 'rich-textarea [contenteditable="true"], div.ql-editor[contenteditable="true"]',
+      enter: 'rich-textarea [contenteditable="true"], div.ql-editor[contenteditable="true"], div[role="textbox"][contenteditable="true"]',
     },
   };
   const captcha = 'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], [data-sitekey], #challenge-form, #cf-challenge-running';
@@ -106,10 +110,25 @@
     if (composer instanceof HTMLTextAreaElement) {
       const { set } = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
       set.call(composer, prompt);
-    } else {
-      composer.textContent = prompt;
+      composer.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: prompt }));
+      return;
     }
-    composer.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: prompt }));
+    if (typeof window !== "undefined" && typeof window.getSelection === "function" && typeof document.createRange === "function") {
+      const selection = window.getSelection();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(composer);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    }
+    if (typeof document.execCommand === "function") {
+      document.execCommand("insertText", false, prompt);
+    }
+    if (composerText(composer).trim() !== prompt.trim()) {
+      composer.textContent = prompt;
+      composer.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: prompt }));
+    }
   }
 
   async function sendPrompt(helpers, config, prompt, conversation) {
@@ -126,7 +145,7 @@
       const issue = blocker(helpers, composer);
       if (issue) return fail(issue);
       if (conversation.href !== location.href || first(config.composer) !== composer ||
-          !editable(composer) || composerText(composer) !== prompt || findVisible(config.generating)) {
+          !editable(composer) || composerText(composer).trim() !== prompt.trim() || findVisible(config.generating)) {
         return fail("网页会话或输入框已变化，未发送触发语");
       }
       const send = first(config.send);

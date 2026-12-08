@@ -299,17 +299,18 @@ test("content bridge pins before sending and queues a same-turn nudge until gene
   const bubble = innerText => ({ ...visible, matches: () => false, innerText });
   const messages = [bubble(previous)];
   const sent = [];
-  const composer = { ...visible, isContentEditable: true, textContent: "", focus() {}, dispatchEvent() {} };
+  const composer = { ...visible, isContentEditable: true, textContent: "",
+    matches: selector => selector.includes('main [contenteditable="true"]'), focus() {}, dispatchEvent() {} };
   const send = { ...visible, getAttribute: () => null,
     click() { sent.push(composer.textContent); composer.textContent = ""; } };
-  let onMessage, generating = false, confirmation = false;
+  let onMessage, generating = false, confirmation = false, showSend = false;
   globals(t, { chrome: { runtime: { id: "fixture", getURL: path => new URL(path, import.meta.url).href,
     onMessage: { addListener: listener => { onMessage = listener; } } } },
   location: { href: pinned }, getComputedStyle: () => ({ visibility: "visible" }),
   HTMLTextAreaElement: class {}, InputEvent: class {},
   document: { querySelectorAll(selector) {
-    if (selector === "#prompt-textarea") return [composer];
-    if (selector === 'button[data-testid="send-button"]') return [send];
+    if (selector === 'main [contenteditable="true"]') return [composer];
+    if (showSend && selector === 'button[data-testid="send-button"]') return [send];
     if (selector === '[data-message-author-role="assistant"]') return messages;
     if (generating && selector.includes('button[aria-label*="Stop"]')) return [visible];
     if (confirmation && selector.startsWith("dialog[open]")) return [visible];
@@ -321,6 +322,10 @@ test("content bridge pins before sending and queues a same-turn nudge until gene
   await import("./content_bridge.js");
   const request = (type, turn_id, args) => new Promise(resolve => onMessage(
     { type, seat: "chatgpt", turn_id, ...args }, { id: "fixture" }, resolve));
+  const emptyHealth = await request("HEALTH_CHECK", undefined, {});
+  assert.equal(emptyHealth.health_ok, true);
+  assert.equal(emptyHealth.assistant_count, 1);
+  showSend = true;
   const start = (tabUrl = home) =>
     request("DISPATCH_TURN", "first", { tabUrl, prompt: "trigger", turn_tag: tag, timeoutMs: 170000 });
   const wrongPage = start();
