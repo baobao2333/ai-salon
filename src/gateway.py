@@ -174,6 +174,47 @@ class Handler(BaseHTTPRequestHandler):
             "WWW-Authenticate": f'Bearer resource_metadata="{self.server.issuer}/.well-known/oauth-protected-resource/mcp", scope="mcp"',
         })
 
+    def read_chunked(self, limit):
+        chunks = bytearray()
+        while True:
+            line = self.rfile.readline(1024)
+            if not line.endswith(b"\r\n"):
+                raise ValueError("Invalid chunk header")
+            size_text = line[:-2].split(b";", 1)[0].strip()
+            if not size_text or len(size_text) > 16 or any(c not in b"0123456789abcdefABCDEF" for c in size_text):
+                raise ValueError("Invalid chunk size")
+            size = int(size_text, 16)
+            if size == 0:
+                while True:
+                    trailer = self.rfile.readline(4096)
+                    if not trailer.endswith(b"\r\n"):
+                        raise ValueError("Invalid chunk trailer")
+                    if trailer == b"\r\n":
+                        return bytes(chunks)
+            if len(chunks) + size > limit:
+                return None
+            data = self.rfile.read(size)
+            if len(data) != size or self.rfile.read(2) != b"\r\n":
+                raise ValueError("Incomplete chunk")
+            chunks.extend(data)
+
+    def read_post_body(self, limit=65536):
+        te_headers = self.headers.get_all("Transfer-Encoding", [])
+        cl_headers = self.headers.get_all("Content-Length", [])
+        if te_headers:
+            if cl_headers or len(te_headers) != 1 or te_headers[0].strip().lower() != "chunked":
+                raise ValueError("Unsupported Transfer-Encoding")
+            return self.read_chunked(limit)
+        if len(cl_headers) != 1 or not cl_headers[0].isascii() or not cl_headers[0].isdecimal():
+            raise ValueError("Invalid Content-Length")
+        size = int(cl_headers[0])
+        if size > limit:
+            return None
+        body = self.rfile.read(size)
+        if len(body) != size:
+            raise ValueError("Incomplete body")
+        return body
+
     def handle_request(self):
         path = urlsplit(self.path).path
         origin = self.headers.get("Origin")
@@ -194,22 +235,18 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if self.command == "POST":
-                length = self.headers.get("Content-Length", "")
-                if self.headers.get("Transfer-Encoding") or not length.isdecimal():
-                    return self.send_data(400)
-                size = int(length)
-                if size > 65536:
+                body = self.read_post_body(65536)
+                if body is None:
+                    LOGGER.info("http method=POST path=%s status=413", path)
                     return self.send_data(413)
-                body = self.rfile.read(size)
-                if len(body) != size:
-                    return self.send_data(400)
             else:
                 body = None
             if path == "/mcp":
                 self.handle_mcp(body)
             else:
                 self.handle_oauth(path, body)
-        except (ValueError, KeyError, TypeError, UnicodeError):
+        except (ValueError, KeyError, TypeError, UnicodeError) as exc:
+            LOGGER.info("http method=%s path=%s status=400 error=%s", self.command, path, type(exc).__name__)
             self.send_data(400)
         except (OSError, http.client.HTTPException):
             LOGGER.warning("upstream or connection unavailable")

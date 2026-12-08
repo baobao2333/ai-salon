@@ -498,3 +498,37 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(runtime.resolve_gateway_port(False, {"SALON_PUBLIC_URL": public_url, "SALON_EXTERNAL_TUNNEL": "1"}), 8787)
         with self.assertRaisesRegex(RuntimeError, "SALON_PUBLIC_URL"):
             runtime.tunnel_args(local_origin, {"SALON_EXTERNAL_TUNNEL": "1"})
+
+    def test_gateway_accepts_chunked_post_and_rejects_oversized_or_smuggled(self):
+        from gateway import Gateway
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "salon.sqlite3")
+            store.initialize()
+            server = Gateway(("127.0.0.1", 0), store, Path(directory))
+            server.configure(f"http://127.0.0.1:{server.server_port}", 1, None)
+            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            worker.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(worker.join)
+            self.addCleanup(server.shutdown)
+
+            def raw_post(headers, raw_body):
+                with closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as conn:
+                    conn.putrequest("POST", "/mcp", skip_accept_encoding=True)
+                    for k, v in headers.items():
+                        conn.putheader(k, v)
+                    conn.endheaders()
+                    conn.send(raw_body)
+                    resp = conn.getresponse()
+                    resp.read()
+                    return resp.status, resp.getheader("WWW-Authenticate")
+
+            payload = b'{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+            chunked = f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n\r\n"
+            status, www_auth = raw_post({"Content-Type": "application/json", "Transfer-Encoding": "chunked"}, chunked)
+            self.assertEqual(status, 401)
+            self.assertIn("resource_metadata=", www_auth or "")
+            oversized = b"10001\r\n" + (b"a" * 65537) + b"\r\n0\r\n\r\n"
+            self.assertEqual(raw_post({"Content-Type": "application/json", "Transfer-Encoding": "chunked"}, oversized)[0], 413)
+            self.assertEqual(raw_post({"Content-Type": "application/json", "Transfer-Encoding": "chunked",
+                                       "Content-Length": str(len(payload))}, chunked)[0], 400)
