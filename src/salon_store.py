@@ -603,6 +603,8 @@ class Store:
             turn = self._turn(db, turn_id)
             if turn["status"] not in ("dispatched", "read_acked"):
                 raise SalonError("Only a turn awaiting a read or draft can be nudged.")
+            if turn["nudge_pending"]:
+                return self._turn_record(turn)
             if turn["nudge_count"] >= max_nudges:
                 return self._finish_turn(db, turn, "needs_human", "Nudge limit reached.")
             return self._turn_record(db.execute("""UPDATE turns SET nudge_count = nudge_count + 1,

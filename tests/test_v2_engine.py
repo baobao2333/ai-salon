@@ -318,6 +318,7 @@ class EngineTest(EngineFixture):
         nudged = self.store.request_nudge(turn["turn_id"])
         self.assertTrue(nudged["nudge_pending"])
         self.assertEqual(nudged["nudge_count"], 1)
+        self.assertEqual(self.store.request_nudge(turn["turn_id"]), nudged)
         self.assertEqual(self.store.claim_next_dispatch("chatgpt")["kind"], "nudge")
         self.assertIsNone(self.store.claim_next_dispatch("chatgpt"))
         self.assertEqual(self.store.request_nudge(turn["turn_id"])["status"], "needs_human")
@@ -449,6 +450,20 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual({file.name for file in Path(directory).iterdir()}, {oauth.name, admin.name})
             for path in (oauth, admin):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_gateway_port_defaults_and_token_tunnel_validation(self):
+        public = {"SALON_PUBLIC_URL": "https://salon.example"}
+        token = {"SALON_TUNNEL_TOKEN": "fake-token"}
+        named_token = {**public, **token}
+        self.assertEqual(runtime.resolve_gateway_port(False, named_token), 8787)
+        self.assertEqual(runtime.resolve_gateway_port(False, {**named_token, "SALON_GATEWAY_PORT": "65535"}), 65535)
+        for port in ("0", "-1", "65536"):
+            with self.subTest(port=port), self.assertRaisesRegex(RuntimeError, "SALON_GATEWAY_PORT"):
+                runtime.resolve_gateway_port(False, {**named_token, "SALON_GATEWAY_PORT": port})
+        self.assertEqual(runtime.resolve_gateway_port(True, named_token), 0)
+        for env in ({}, public, token, {**public, "SALON_TUNNEL_NAME": "salon"}):
+            with self.subTest(env=env):
+                self.assertEqual(runtime.resolve_gateway_port(False, env), 0)
 
     def test_tunnel_arguments_with_and_without_stable_issuer(self):
         local_origin = "http://127.0.0.1:4321"

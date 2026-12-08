@@ -110,6 +110,15 @@ def ensure_running(child, name):
         raise RuntimeError(f"{name} exited with status {child.returncode}. See runtime logs.")
 
 
+def resolve_gateway_port(local, env):
+    # Remotely managed tunnels need a fixed origin port in their ingress configuration.
+    token_tunnel = not local and env.get("SALON_PUBLIC_URL") and env.get("SALON_TUNNEL_TOKEN")
+    port = int(env.get("SALON_GATEWAY_PORT", "8787" if token_tunnel else "0"))
+    if token_tunnel and not 1 <= port <= 65535:
+        raise RuntimeError("SALON_GATEWAY_PORT must be between 1 and 65535 in token tunnel mode.")
+    return port
+
+
 def tunnel_args(local_origin, env):
     public_url = env.get("SALON_PUBLIC_URL")
     token, name = env.get("SALON_TUNNEL_TOKEN"), env.get("SALON_TUNNEL_NAME")
@@ -162,8 +171,7 @@ def serve(local):
         STATE.unlink(missing_ok=True)
         store = Store(ROOT / "data" / "salon.sqlite3")
         store.seed()
-        # Remotely managed tunnels need a fixed origin port in their ingress configuration.
-        gateway_port = int(os.environ.get("SALON_GATEWAY_PORT", "0"))
+        gateway_port = resolve_gateway_port(local, os.environ)
         server = Gateway(("127.0.0.1", gateway_port), store, RUNTIME,
                          enable_mcp_write=os.environ.get("SALON_ENABLE_MCP_WRITE") == "1")
         children = []

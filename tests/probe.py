@@ -99,6 +99,12 @@ def authorize(callback, client_name, auth_method):
     return result["access_token"]
 
 
+audit_path = ROOT / "runtime" / "audit-local.jsonl"
+try:
+    audit_offset = audit_path.stat().st_size
+except FileNotFoundError:
+    audit_offset = 0
+
 status, _, metadata = send("/.well-known/oauth-protected-resource/mcp")
 assert status == 200 and metadata["resource"] == TARGET["url"]
 assert send("/mcp/oauth/register", {"redirect_uris": ["https://example.com/"]})[0] == 400
@@ -197,7 +203,9 @@ assert published["turn"]["status"] == "published" and published["message"]["turn
 assert admin(f"state?topic_id={topic_id}")["cursors"][0]["last_committed_seq"] == point["seq"]
 assert call("get_turn_packet", chatgpt)["structuredContent"]["status"] == "wait"
 
-audit = (ROOT / "runtime" / "audit-local.jsonl").read_text()
+with audit_path.open("rb") as stream:
+    stream.seek(audit_offset)
+    audit = stream.read().decode("utf-8")
 entries = [row for line in audit.splitlines() if (row := json.loads(line)).get("turn_id") == turn_id]
 assert any(row["client"] == "chatgpt" and row["client_fingerprint"] and row["tool"] == "get_turn_packet"
            and row["topic_id"] == topic_id and row["status"] == "your_turn" and row["returned_seq"] == [point["seq"]]
