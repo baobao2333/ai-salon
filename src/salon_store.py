@@ -28,7 +28,7 @@ RULES = (
 )
 AUTO_CONFIG = {
     "max_rounds": 6, "max_chars": 1200, "read_timeout_sec": 60,
-    "reply_timeout_sec": 180, "allow_moderator_closure": True,
+    "reply_timeout_sec": 180, "allow_moderator_closure": True, "auto_loop": False,
 }
 SUMMARY = {"consensus": [], "disagreements": [], "open_questions": [], "final_brief": None}
 CHARTER = ("topic_id", "title", "goal", "deliverable", "premises", "phase")
@@ -266,12 +266,18 @@ class Store:
         row = db.execute("SELECT * FROM topics WHERE topic_id = ?", (topic_id,)).fetchone()
         if row is None:
             raise SalonError("Topic does not exist in this room.")
-        return record(row, "premises", "summary_state", "auto_config")
+        topic = record(row, "premises", "summary_state", "auto_config")
+        topic["auto_config"] = {**AUTO_CONFIG, **topic["auto_config"]}
+        return topic
 
     @staticmethod
     def _topics(db):
-        return [record(row, "premises", "summary_state", "auto_config") for row in
-                db.execute("SELECT * FROM topics ORDER BY created_at, topic_id")]
+        topics = []
+        for row in db.execute("SELECT * FROM topics ORDER BY created_at, topic_id"):
+            topic = record(row, "premises", "summary_state", "auto_config")
+            topic["auto_config"] = {**AUTO_CONFIG, **topic["auto_config"]}
+            topics.append(topic)
+        return topics
 
     def get_topic(self, topic_id=None):
         with self.transaction(read_only=True) as db:
@@ -286,7 +292,7 @@ class Store:
         if not isinstance(changes, dict) or changes.keys() - AUTO_CONFIG.keys():
             raise SalonError("Invalid auto_config.")
         for key, value in changes.items():
-            if key == "allow_moderator_closure":
+            if key in ("allow_moderator_closure", "auto_loop"):
                 require_bool(value, key)
             else:
                 require_int(value, key, high=MAX_CONTENT if key == "max_chars" else 2**31 - 1)
