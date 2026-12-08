@@ -274,7 +274,7 @@ async function pollSeat(seat, state) {
   const pending = { dispatch, startedFromHome: isBlankHomeUrl(tab.url, seat) };
   active.set(seat, pending);
   void tabMessage(binding.tabId, { type: "DISPATCH_TURN", ...message, tabUrl: tab.url,
-    turn_tag: dispatch.turn_tag, timeoutMs: 170000 }).then(outcome => {
+    turn_tag: dispatch.turn_tag, timeoutMs: 300000 }).then(outcome => {
     pending.outcome ??= outcome;
     return tick();
   });

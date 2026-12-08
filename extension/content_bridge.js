@@ -16,6 +16,7 @@
         'article[data-testid^="conversation-turn-"]:not([data-turn="user"])',
         '[data-testid^="conversation-turn-"]',
         '.agent-turn',
+        'main .markdown',
       ],
       generating: 'button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]',
       enter: '#prompt-textarea, div.ProseMirror[contenteditable="true"], textarea[data-id], form [contenteditable="true"], main [contenteditable="true"]',
@@ -102,13 +103,20 @@
     return body && visible(body) ? extractMarkdown(body) : "";
   }
 
+  function hasConfirmModal(helpers) {
+    // Only flag modals whose own text explicitly asks for tool/connector confirmation or approval
+    // AND present an interactive button — ignore benign ChatGPT/Gemini popovers and activity drawers.
+    const dialogs = [...document.querySelectorAll(dialog)].filter(visible);
+    return dialogs.some(node => Boolean(node.querySelector?.("button")) && helpers.isConfirmationText(node.innerText));
+  }
+
   function blocker(helpers, composer) {
     // Inspect site notices, not arbitrary discussion text (which may itself discuss CAPTCHAs or permissions).
     const bodyText = composer ? [...document.querySelectorAll(notices)].filter(visible)
       .filter(node => !node.closest('[data-message-author-role], model-response, message-content'))
       .map(node => node.innerText).join("\n") : document.body.innerText;
     return helpers.detectBlockerState({ url: location.href, bodyText,
-      hasCaptchaNode: Boolean(findVisible(captcha)), hasConfirmDialog: Boolean(findVisible(dialog)),
+      hasCaptchaNode: Boolean(findVisible(captcha)), hasConfirmDialog: hasConfirmModal(helpers),
       hasLoginForm: Boolean(findVisible(login)) });
   }
 
@@ -151,12 +159,16 @@
   }
 
   async function sendPrompt(helpers, config, prompt, conversation) {
+    // Wait calmly if the page is still finishing a prior reply instead of throwing an immediate error.
+    for (let waited = 0; waited < 90 && findVisible(config.generating); waited += 1) {
+      await delay(1000);
+    }
     const composer = first(config.composer);
     const gate = blocker(helpers, composer);
     if (gate) return fail(gate);
     if (!editable(composer)) return fail("未找到可用的网页输入框");
     if (!first(config.send) && !canEnter(composer, config)) return fail("未找到网页发送方式");
-    if (findVisible(config.generating)) return fail("网页正在生成，请等待当前回复结束");
+    if (findVisible(config.generating)) return fail("网页持续生成超过 90 秒仍未结束，请查看网页");
     if (composerText(composer).trim()) return fail("输入框中有未发送的内容，未覆盖");
 
     writePrompt(composer, prompt);
@@ -194,13 +206,12 @@
     const sent = await sendPrompt(helpers, config, prompt, conversation);
     if (!sent.ok) return sent;
     let baselineCount = sent.baseline.length;
-    const deadline = performance.now() + timeoutMs;
+    let deadline = performance.now() + timeoutMs;
+    const hardDeadline = performance.now() + Math.max(timeoutMs * 2, 480000);
     let progress = { lastText: "", stableTicks: 0 };
-    while (performance.now() < deadline) {
+    let confirmTicks = 0;
+    while (performance.now() < Math.min(deadline, hardDeadline)) {
       await delay(1000);
-      const issue = blocker(helpers, first(config.composer));
-      if (issue) return fail(issue);
-      if (performance.now() >= deadline) break;
       const current = new URL(location.href);
       const nodes = assistantNodes(config);
       const migrationMode = startedFromHome ? "from_home" : true;
@@ -210,18 +221,35 @@
       }
       conversation = current;
       const isGenerating = Boolean(findVisible(config.generating));
-      if (run.nudge !== undefined && !isGenerating) {
+      const prevText = progress.lastText;
+      progress = helpers.evaluateCaptureProgress({ baselineCount,
+        currentMessages: nodes.map(assistantText), isGenerating,
+        lastText: progress.lastText, stableTicks: progress.stableTicks, requiredStableTicks: 3, turnTag: turn_tag });
+      const activelyStreaming = isGenerating || progress.lastText !== prevText;
+      if (activelyStreaming) {
+        // Keep the idle deadline fresh while the model is visibly producing output.
+        deadline = Math.max(deadline, performance.now() + 90000);
+      }
+      const issue = blocker(helpers, first(config.composer));
+      if (issue) {
+        const isConfirm = issue.includes("人工确认");
+        if (!isConfirm) return fail(issue);
+        confirmTicks = activelyStreaming ? 0 : confirmTicks + 1;
+        if (confirmTicks >= 15) return fail(issue);
+      } else {
+        confirmTicks = 0;
+      }
+      if (performance.now() >= Math.min(deadline, hardDeadline)) break;
+      if (run.nudge !== undefined && !isGenerating && !issue) {
         const prompt = run.nudge;
         run.nudge = undefined;
         const nudged = await sendPrompt(helpers, config, prompt, conversation);
         if (!nudged.ok) return nudged;
         baselineCount = nudged.baseline.length;
         progress = { lastText: "", stableTicks: 0 };
+        confirmTicks = 0;
         continue;
       }
-      progress = helpers.evaluateCaptureProgress({ baselineCount,
-        currentMessages: nodes.map(assistantText), isGenerating,
-        lastText: progress.lastText, stableTicks: progress.stableTicks, requiredStableTicks: 3, turnTag: turn_tag });
       if (progress.state === "ready") return { ok: true, content: progress.content };
     }
     return fail("网页回复超时或未完成生成");

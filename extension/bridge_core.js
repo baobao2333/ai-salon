@@ -40,7 +40,11 @@ export function buildTriggerText({ prompt }, prefix) {
 const HUMAN_CHECK = /captcha|cloudflare turnstile|verify (?:that )?you (?:are|'re) human|checking (?:your browser|if the site connection is secure)|人机验证|验证您?是人类|验证你是人类/i;
 const LOGIN_WALL = /(?:please )?(?:log|sign) ?in (?:again|to continue|to use)|session (?:has )?expired|登录已过期|会话已过期|请重新登录|登录后继续/i;
 const RATE_LIMIT = /rate limit|too many requests|(?:reached|hit) (?:your|the) [^\n.]{0,40}\blimit\b|usage limit reached|请求过于频繁|达到(?:了)?(?:使用|消息|请求)上限|用量上限/i;
-const CONFIRMATION = /(?:confirm|allow) (?:the )?(?:tool|connector|app|action|MCP)|\b(?:MCP|tool|connector)\b.{0,24}\b(?:confirmation|permission|approval)\b|(?:MCP|工具|连接器).{0,16}(?:确认|授权)|(?:确认|允许).{0,12}(?:调用|工具|连接器)/i;
+const CONFIRMATION = /(?:confirm|allow|approve) (?:the )?(?:tool|connector|app|action|MCP)|\b(?:MCP|tool|connector)\b.{0,24}\b(?:confirmation|permission|approval)\b|(?:MCP|工具|连接器).{0,16}(?:确认|授权|允许)|(?:确认|允许).{0,12}(?:调用|运行|执行).{0,12}(?:工具|连接器|MCP)/i;
+
+export function isConfirmationText(text) {
+  return CONFIRMATION.test(String(text || ""));
+}
 
 export function detectBlockerState({ url, bodyText, hasCaptchaNode, hasConfirmDialog, hasLoginForm }) {
   if (hasCaptchaNode || HUMAN_CHECK.test(bodyText)) return "网页要求人机验证，请手动完成";

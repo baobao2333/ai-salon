@@ -314,6 +314,8 @@ test("content bridge pins before sending and queues a same-turn nudge until gene
     matches: selector => selector.includes('main [contenteditable="true"]'), focus() {}, dispatchEvent() {} };
   const send = { ...visible, getAttribute: () => null,
     click() { sent.push(composer.textContent); composer.textContent = ""; } };
+  const confirmModal = { ...visible, innerText: "Allow MCP tool call confirmation", querySelector: s => s === "button" ? visible : null };
+  const benignPopover = { ...visible, innerText: "Calling AI Salon", querySelector: () => null };
   let onMessage, generating = false, confirmation = false, showSend = false;
   globals(t, { chrome: { runtime: { id: "fixture", getURL: path => new URL(path, import.meta.url).href,
     onMessage: { addListener: listener => { onMessage = listener; } } } },
@@ -324,7 +326,7 @@ test("content bridge pins before sending and queues a same-turn nudge until gene
     if (showSend && selector === 'button[data-testid="send-button"]') return [send];
     if (selector === '[data-message-author-role="assistant"]') return messages;
     if (generating && selector.includes('button[aria-label*="Stop"]')) return [visible];
-    if (confirmation && selector.startsWith("dialog[open]")) return [visible];
+    if (selector.startsWith("dialog[open]")) return confirmation ? [confirmModal] : [benignPopover];
     return [];
   } } });
   const timers = [];
@@ -372,7 +374,7 @@ test("content bridge pins before sending and queues a same-turn nudge until gene
   await drain();
   await request("NUDGE_TURN", "first", { prompt: "must not send" });
   confirmation = true;
-  await tick();
+  for (let i = 0; i < 15; i++) await tick();
   assert.match((await blocked).issue, /人工确认/);
   assert.deepEqual(sent, ["trigger", "nudge", "trigger"]);
 });
