@@ -430,7 +430,14 @@ class AdminTest(EngineFixture):
         self.api("PATCH", f"topics/{topic_id}", {"phase": "debate"})
         auto_msg = self.api("POST", "messages", {"topic_id": topic_id, "content": "继续聊聊落地细节", "auto_continue": True})
         self.assertEqual(auto_msg["loop"]["action"], "started")
-        self.api("POST", f"turns/{auto_msg['loop']['turn_id']}/cancel")
+        sync_turn_id = auto_msg["loop"]["turn_id"]
+        sync_pkt = self.store.get_turn_packet("gemini")
+        self.store.mark_turn_timed_out(sync_turn_id)
+        recovered = self.api("POST", "bridge/sync-reply", {
+            "seat": "gemini", "topic_id": topic_id, "content": sync_pkt["turn_tag"] + "\n已有完整回答", "resume_loop": False,
+        })
+        self.assertEqual((recovered["turn_id"], recovered["status"]), (sync_turn_id, "draft_received"))
+        self.api("POST", f"turns/{sync_turn_id}/cancel")
         turn = self.api("POST", "turns", {"assignee": "chatgpt", "focus_instruction": "As needed", "auto_dispatch": True})
         turn_id = turn["turn_id"]
         self.assertTrue(self.api("POST", f"turns/{turn_id}/nudge")["nudge_pending"])

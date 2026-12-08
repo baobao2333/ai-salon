@@ -258,7 +258,27 @@ async function pollSeat(seat, state) {
     await setStatus(seat, { ...health, issue });
     await updateBadge();
   }
-  if (!health.health_ok || state.room.paused || !turn) return;
+  if (!health.health_ok || state.room.paused) return;
+  // Passive zero-prompt recovery: if this seat already read a recent turn that hasn't been published yet,
+  // scan the webpage for its finished reply BEFORE ever considering a new prompt.
+  const recoverableStatuses = new Set(["dispatched", "read_acked", "timed_out", "needs_human"]);
+  if (!run && !state.room.mcp_write_enabled) {
+    const recoverable = state.turns
+      .filter(item => item.assignee === seat && item.read_at && recoverableStatuses.has(item.status))
+      .map(item => item.turn_tag)
+      .reverse();
+    if (recoverable.length) {
+      const scanned = await tabMessage(binding.tabId, { type: "SCAN_EXISTING_REPLY", seat, turn_tags: recoverable });
+      if (scanned.response?.ok) {
+        await api("bridge/sync-reply", { seat, topic_id: state.topic.topic_id, content: scanned.response.content, resume_loop: true });
+        await setStatus(seat, { health_ok: true, health_detail: "已直接同步网页里的已有回复" });
+        await updateBadge();
+        return;
+      }
+      if (scanned.response?.generating) return;
+    }
+  }
+  if (!turn) return;
   if (run ? run.outcome || !turn.nudge_pending || turn.turn_id !== run.dispatch.turn_id
       : turn.status !== "queued" && !turn.nudge_pending) return;
 

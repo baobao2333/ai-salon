@@ -502,32 +502,39 @@ function render() {
   if (halted) {
     const card = el('div', '', 'card-inline warn');
     const who = names[latestTurn.assignee];
+    const hasUnreadCandidate = turns.some(t => t.assignee === latestTurn.assignee && t.read_at && t.status !== 'published');
     card.append(
-      el('h3', `${who} 网页暂时卡住了`),
-      el('p', latestTurn.needs_human_reason || '等待回复超时，请切换过去看一眼网页状态。', 'muted'),
+      el('h3', `${who} 暂时停住了`),
+      el('p', latestTurn.needs_human_reason || '等待回复超时。如果网页里其实已经答完，不需要重新提问——刷新扩展后会先自动同步网页已有回复，或直接粘贴到下方。', 'muted'),
     );
     const actions = el('div', '', 'row');
-    const retry = el('button', '处理好了，重试继续', 'primary');
+    const retry = el('button', '重新让它回答（会新发一次提问）');
     retry.type = 'button';
-    retry.onclick = () => void runAction(send => send('POST', 'loop/start', { topic_id: topic.topic_id, first_seat: latestTurn.assignee }), '已重新唤醒继续讨论');
+    retry.onclick = () => {
+      if (hasUnreadCandidate && !confirm(`${who} 刚才已经读过任务包，网页里可能已有完整回答。确定要重新发一次新提问吗？`)) return;
+      void runAction(send => send('POST', 'loop/start', { topic_id: topic.topic_id, first_seat: latestTurn.assignee }), '已发送新一轮提问');
+    };
     actions.append(retry);
     card.append(actions);
-    if (latestTurn.read_at) {
+    const rescueTarget = turns.findLast(t => t.assignee === latestTurn.assignee && t.read_at && t.status !== 'published');
+    if (rescueTarget) {
       const details = el('details');
-      details.append(el('summary', '或者手动把网页里的回复粘贴进来'));
+      details.open = true;
+      details.append(el('summary', '直接同步网页里已写好的回答（不消耗新提问额度）'));
       const form = el('form', '', 'stack');
       const ta = el('textarea');
       ta.rows = 3;
-      ta.placeholder = '粘贴该条回复正文';
-      const sub = el('button', '补录并继续');
+      ta.placeholder = `把 ${who} 网页里已经回答好的内容粘贴到这里即可继续`;
+      const sub = el('button', '导入已有回复并继续', 'primary');
       form.append(ta, sub);
       form.onsubmit = e => {
         e.preventDefault();
-        if (!ta.value.trim()) return;
-        void runAction(send => send('POST', 'bridge/capture', {
-          seat: latestTurn.assignee, turn_id: latestTurn.turn_id, dispatch_nonce: latestTurn.dispatch_nonce,
-          content: `${latestTurn.turn_tag}\n${ta.value.trim()}`, manual: true,
-        }), '已补录回复');
+        const raw = ta.value.trim();
+        if (!raw) return;
+        const content = raw.includes(rescueTarget.turn_tag) ? raw : `${rescueTarget.turn_tag}\n${raw}`;
+        void runAction(send => send('POST', 'bridge/sync-reply', {
+          seat: rescueTarget.assignee, topic_id: topic.topic_id, content, resume_loop: true,
+        }), '已导入网页回复，正在交给主持人并衔接下一位');
       };
       details.append(form);
       card.append(details);

@@ -574,6 +574,36 @@ class Store:
                              (content, source, optional_json(structured), stamp, stamp, turn_id)).fetchone()
             return self._turn_record(row)
 
+    def recover_existing_reply(self, seat, content, *, topic_id=None, source="page_sync", resume_loop=True):
+        """Sync an already-written reply from the Web tab without sending a new prompt."""
+        require_choice(seat, SEATS, "seat")
+        require_content(content)
+        require_text(source, "draft source")
+        require_bool(resume_loop, "resume_loop")
+        with self.transaction() as db:
+            topic = self._topic(db, topic_id)
+            topic_id = topic["topic_id"]
+            rows = db.execute("""SELECT * FROM turns WHERE topic_id = ? AND assignee = ?
+                AND status IN ('dispatched', 'read_acked', 'timed_out', 'needs_human')
+                ORDER BY round_no DESC""", (topic_id, seat)).fetchall()
+            target = next((r for r in rows if r["turn_tag"] in content), None)
+            if target is None:
+                raise SalonError("No uncollected turn matched the verification tag in the captured reply.")
+            if target["read_at"] is None:
+                raise SalonError("Matched turn was never read via get_turn_packet (read_at missing).")
+            stamp = now()
+            # Cancel any other stale in-flight turns on this seat so the unique index stays clean.
+            db.execute(f"""UPDATE turns SET status = 'cancelled', nudge_pending = 0, updated_at = ?
+                WHERE assignee = ? AND status IN {INFLIGHT} AND turn_id != ?""", (stamp, seat, target["turn_id"]))
+            row = db.execute("""UPDATE turns SET status = 'draft_received', draft_content = ?, draft_source = ?,
+                draft_received_at = ?, needs_human_reason = NULL, nudge_pending = 0, updated_at = ?
+                WHERE turn_id = ? RETURNING *""",
+                             (content, source, stamp, stamp, target["turn_id"])).fetchone()
+            if resume_loop and topic["phase"] in ("framing", "debate", "converge"):
+                self._update_topic_tx(db, topic_id, auto_config={"auto_loop": True},
+                                      phase="debate" if topic["phase"] == "framing" else None)
+            return self._turn_record(row)
+
     def _publish_turn_tx(self, db, turn_id, *, request_id=None, content_override=None, reply_to_seq=None):
         turn = self._turn(db, turn_id)
         reply_to = self._reply_id(db, turn["topic_id"], "public", reply_to_seq)

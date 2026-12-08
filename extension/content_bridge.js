@@ -82,44 +82,36 @@
   }
 
   function findReplyByTurnTag(turnTag) {
-    if (!turnTag || typeof document.createTreeWalker !== "function" || !document.body) return "";
+    if (!turnTag || !document.body) return "";
     const tagRe = /\[TURN-\d{2}-[0-9A-F]{4}\]/g;
-    let matchNode = null;
-    const scan = root => {
-      const walker = document.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
-      let cur;
-      while ((cur = walker.nextNode())) {
-        if (cur.nodeValue && cur.nodeValue.includes(turnTag)) {
-          const parent = cur.parentElement;
-          if (parent && visible(parent) && !parent.closest?.('[contenteditable="true"], textarea, form')) {
-            matchNode = parent;
-          }
-        }
-      }
-      if (root.querySelectorAll) {
-        for (const host of root.querySelectorAll("*")) {
-          if (host.shadowRoot) scan(host.shadowRoot);
-        }
-      }
-    };
-    scan(document.body);
-    if (!matchNode) return "";
-    let box = matchNode;
-    while (box.parentElement) {
-      const parent = box.parentElement;
-      const tag = parent.tagName?.toLowerCase();
-      if (!tag || tag === "body" || tag === "html" || tag === "main" || parent.getAttribute?.("role") === "main") break;
-      if (parent.querySelector?.('[contenteditable="true"], textarea, form')) break;
-      const text = parent.innerText || "";
-      if (text.includes("get_turn_packet")) break;
-      const tags = new Set(text.match(tagRe) || []);
-      if (tags.size > 1) break;
-      box = parent;
-      if (parent.matches?.('[data-message-author-role="assistant"], article, section, model-response, message-content, .markdown, .prose')) {
-        break;
+    // 1. Find the tightest visible element whose rendered innerText contains turnTag
+    //    (works even when the tag is split across multiple inline spans).
+    let deepest = null;
+    for (const node of queryAllDeep("article, section, model-response, message-content, .markdown, .prose, div, p", document.body)) {
+      if (!visible(node) || node.closest?.('[contenteditable="true"], textarea, form')) continue;
+      if (node.querySelector?.('[contenteditable="true"], textarea, form')) continue;
+      const txt = node.innerText || "";
+      if (!txt.includes(turnTag) || txt.includes("get_turn_packet")) continue;
+      const tags = new Set(txt.match(tagRe) || []);
+      if (tags.size > 1) continue;
+      if (!deepest || (txt.length >= (deepest.innerText || "").length && txt.length < 32000)) {
+        deepest = node;
       }
     }
-    return extractMarkdown(box);
+    if (deepest) return extractMarkdown(deepest);
+
+    // 2. Final zero-selector fallback: slice directly from document.body.innerText starting at turnTag.
+    const full = document.body.innerText || "";
+    const idx = full.lastIndexOf(turnTag);
+    if (idx === -1) return "";
+    let slice = full.slice(idx);
+    for (const stopper of ["请调用 AI Salon", "请继续当前 AI Salon", "ChatGPT 可能会犯错", "ChatGPT can make mistakes", "Gemini 可能会显示不准确"]) {
+      const cut = slice.indexOf(stopper);
+      if (cut > turnTag.length) slice = slice.slice(0, cut);
+    }
+    const nextTag = slice.slice(turnTag.length).search(tagRe);
+    if (nextTag !== -1) slice = slice.slice(0, turnTag.length + nextTag);
+    return slice.trim();
   }
 
   function extractMarkdown(root) {
@@ -334,6 +326,18 @@
       return message.type === "HEALTH_CHECK" ? { health_ok: false, health_detail: issue } : { ok: false, issue };
     }
     if (message.type === "HEALTH_CHECK") return health(helpers, seat);
+    if (message.type === "SCAN_EXISTING_REPLY") {
+      const config = configs[seat];
+      if (findVisible(config.generating)) return { ok: false, generating: true };
+      const tags = Array.isArray(message.turn_tags) ? message.turn_tags : [];
+      for (const tag of tags) {
+        const text = findReplyByTurnTag(tag);
+        if (text && text.includes(tag) && text.trim().length > tag.length + 10) {
+          return { ok: true, turn_tag: tag, content: text };
+        }
+      }
+      return { ok: false };
+    }
     if (message.type === "RECOVER_BY_TAG") {
       const config = configs[seat];
       if (findVisible(config.generating)) return { ok: false, generating: true };
@@ -360,7 +364,7 @@
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || sender.tab ||
-        !["HEALTH_CHECK", "DISPATCH_TURN", "NUDGE_TURN", "RECOVER_BY_TAG"].includes(message.type)) return;
+        !["HEALTH_CHECK", "DISPATCH_TURN", "NUDGE_TURN", "RECOVER_BY_TAG", "SCAN_EXISTING_REPLY"].includes(message.type)) return;
     void handle(message).then(respond);
     return true;
   });

@@ -158,6 +158,7 @@ test("worker pins conversations, recovers claims and isolates endpoint changes",
       assert.equal("adminToken" in message, false);
       switch (message.type) {
         case "HEALTH_CHECK": resolve({ health_ok: true, health_detail: "网页就绪" }); break;
+        case "SCAN_EXISTING_REPLY": resolve({ ok: false }); break;
         case "DISPATCH_TURN": messages.push(message); complete = resolve; break;
         case "NUDGE_TURN": messages.push(message); resolve({ ok: true }); break;
         default: assert.fail(message.type);

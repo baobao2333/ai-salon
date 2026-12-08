@@ -58,6 +58,10 @@ class AdminServer(ThreadingHTTPServer):
         return self.store.submit_draft(turn_id, dispatch_nonce, seat, content,
                                        "manual_rescue" if manual else "web_bridge", structured=structured)
 
+    def sync_reply(self, seat, content, topic_id=None, resume_loop=True):
+        return self.store.recover_existing_reply(seat, content, topic_id=topic_id, source="page_sync",
+                                                 resume_loop=resume_loop)
+
     def start_loop(self, topic_id=None, first_seat="chatgpt", focus_instruction=None, cited_seqs=None):
         return Orchestrator(self.store).start_loop(topic_id, first_seat=first_seat,
                                                    focus_instruction=focus_instruction, cited_seqs=cited_seqs)
@@ -77,6 +81,7 @@ class AdminServer(ThreadingHTTPServer):
             ("POST", "/api/bridge/heartbeat"): store.heartbeat_seat_binding,
             ("POST", "/api/bridge/poll"): store.claim_next_dispatch,
             ("POST", "/api/bridge/capture"): self.capture,
+            ("POST", "/api/bridge/sync-reply"): self.sync_reply,
             ("POST", "/api/bridge/report-issue"): store.report_bridge_issue,
         }
         if (method, path) in direct:
