@@ -13,10 +13,13 @@
       assistant: [
         '[data-message-author-role="assistant"]',
         'article[data-turn="assistant"]',
+        'section[data-turn="assistant"]',
+        '[data-turn="assistant"]',
         'article[data-testid^="conversation-turn-"]:not([data-turn="user"])',
         '[data-testid^="conversation-turn-"]',
         '.agent-turn',
-        'main .markdown',
+        '.markdown',
+        '.prose',
       ],
       generating: 'button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]',
       enter: '#prompt-textarea, div.ProseMirror[contenteditable="true"], textarea[data-id], form [contenteditable="true"], main [contenteditable="true"]',
@@ -51,15 +54,72 @@
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   const fail = issue => ({ ok: false, issue });
 
+  function queryAllDeep(selector, root = document) {
+    const out = [];
+    const visit = scope => {
+      if (!scope?.querySelectorAll) return;
+      for (const el of scope.querySelectorAll(selector)) out.push(el);
+      if (scope.querySelectorAll) {
+        for (const host of scope.querySelectorAll("*")) {
+          if (host.shadowRoot) visit(host.shadowRoot);
+        }
+      }
+    };
+    visit(root);
+    return out;
+  }
+
   function assistantNodes(config) {
     for (const selector of config.assistant) {
-      const nodes = [...document.querySelectorAll(selector)].filter(node =>
+      const nodes = queryAllDeep(selector).filter(node =>
         node.getAttribute?.("data-turn") !== "user"
         && node.getAttribute?.("data-message-author-role") !== "user"
-        && !node.querySelector?.('[data-message-author-role="user"]'));
+        && !node.closest?.('[data-message-author-role="user"], [data-turn="user"], form')
+        && !node.querySelector?.('[data-message-author-role="user"], [contenteditable="true"], textarea'));
       if (nodes.length) return nodes;
     }
     return [];
+  }
+
+  function findReplyByTurnTag(turnTag) {
+    if (!turnTag || typeof document.createTreeWalker !== "function" || !document.body) return "";
+    const tagRe = /\[TURN-\d{2}-[0-9A-F]{4}\]/g;
+    let matchNode = null;
+    const scan = root => {
+      const walker = document.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
+      let cur;
+      while ((cur = walker.nextNode())) {
+        if (cur.nodeValue && cur.nodeValue.includes(turnTag)) {
+          const parent = cur.parentElement;
+          if (parent && visible(parent) && !parent.closest?.('[contenteditable="true"], textarea, form')) {
+            matchNode = parent;
+          }
+        }
+      }
+      if (root.querySelectorAll) {
+        for (const host of root.querySelectorAll("*")) {
+          if (host.shadowRoot) scan(host.shadowRoot);
+        }
+      }
+    };
+    scan(document.body);
+    if (!matchNode) return "";
+    let box = matchNode;
+    while (box.parentElement) {
+      const parent = box.parentElement;
+      const tag = parent.tagName?.toLowerCase();
+      if (!tag || tag === "body" || tag === "html" || tag === "main" || parent.getAttribute?.("role") === "main") break;
+      if (parent.querySelector?.('[contenteditable="true"], textarea, form')) break;
+      const text = parent.innerText || "";
+      if (text.includes("get_turn_packet")) break;
+      const tags = new Set(text.match(tagRe) || []);
+      if (tags.size > 1) break;
+      box = parent;
+      if (parent.matches?.('[data-message-author-role="assistant"], article, section, model-response, message-content, .markdown, .prose')) {
+        break;
+      }
+    }
+    return extractMarkdown(box);
   }
 
   function extractMarkdown(root) {
@@ -222,8 +282,18 @@
       conversation = current;
       const isGenerating = Boolean(findVisible(config.generating));
       const prevText = progress.lastText;
-      progress = helpers.evaluateCaptureProgress({ baselineCount,
-        currentMessages: nodes.map(assistantText), isGenerating,
+      let currentMessages = nodes.map(assistantText);
+      let effectiveBaseline = baselineCount;
+      // Selector-independent fallback: if the unique turn tag is visibly rendered on page, capture its container directly.
+      if (!currentMessages.slice(baselineCount).some(t => t.trim() !== "")) {
+        const tagText = findReplyByTurnTag(turn_tag);
+        if (tagText) {
+          currentMessages = [tagText];
+          effectiveBaseline = 0;
+        }
+      }
+      progress = helpers.evaluateCaptureProgress({ baselineCount: effectiveBaseline,
+        currentMessages, isGenerating,
         lastText: progress.lastText, stableTicks: progress.stableTicks, requiredStableTicks: 3, turnTag: turn_tag });
       const activelyStreaming = isGenerating || progress.lastText !== prevText;
       if (activelyStreaming) {
@@ -264,6 +334,15 @@
       return message.type === "HEALTH_CHECK" ? { health_ok: false, health_detail: issue } : { ok: false, issue };
     }
     if (message.type === "HEALTH_CHECK") return health(helpers, seat);
+    if (message.type === "RECOVER_BY_TAG") {
+      const config = configs[seat];
+      if (findVisible(config.generating)) return { ok: false, generating: true };
+      const text = findReplyByTurnTag(message.turn_tag);
+      if (text && text.includes(message.turn_tag)) return { ok: true, content: text };
+      const nodes = assistantNodes(config);
+      const found = nodes.map(assistantText).findLast(t => t.includes(message.turn_tag));
+      return found ? { ok: true, content: found } : { ok: false };
+    }
     if (message.type === "NUDGE_TURN") {
       if (active?.turnId !== message.turn_id) return fail("当前网页没有匹配的进行中回合，催促未送达");
       // The capture loop alone writes the composer and advances its baseline.
@@ -281,7 +360,7 @@
 
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || sender.tab ||
-        !["HEALTH_CHECK", "DISPATCH_TURN", "NUDGE_TURN"].includes(message.type)) return;
+        !["HEALTH_CHECK", "DISPATCH_TURN", "NUDGE_TURN", "RECOVER_BY_TAG"].includes(message.type)) return;
     void handle(message).then(respond);
     return true;
   });

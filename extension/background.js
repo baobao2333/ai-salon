@@ -155,8 +155,19 @@ async function pollSeat(seat, state) {
 
   const interrupted = config.inflight[seat];
   if (!run && interrupted) {
-    // The saved ID can predate the claim. Only an already-claimed turn must not be resent.
+    // The saved ID can predate the claim. If the model already read the packet, try tag-anchored capture first.
     const turn = await api(`turns/${encodeURIComponent(interrupted)}`);
+    if (turn.status === "read_acked" && !state.room.mcp_write_enabled) {
+      const recovered = await tabMessage(binding.tabId, { type: "RECOVER_BY_TAG", seat, turn_id: turn.turn_id, turn_tag: turn.turn_tag });
+      if (recovered.response?.ok) {
+        await api("bridge/capture", { seat, turn_id: turn.turn_id, dispatch_nonce: turn.dispatch_nonce, content: recovered.response.content });
+        await setInflight(seat);
+        await setStatus(seat, { health_ok: true, health_detail: "已恢复并采集网页回复" });
+        await updateBadge();
+        return;
+      }
+      if (recovered.response?.generating) return;
+    }
     const abandoned = turn.status === "dispatched" || turn.status === "read_acked";
     if (abandoned) await reportIssue(seat, "网页桥接后台中断，请核对网页回复并手动处理", interrupted);
     await setInflight(seat);
