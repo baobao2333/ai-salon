@@ -10,7 +10,13 @@
         'button[aria-label*="Send prompt"]', 'button[aria-label*="发送提示"]',
         'button[aria-label="Send message"]', 'button[aria-label="发送消息"]', 'button[aria-label="发送"]',
         'form button[type="submit"]:not([data-testid="stop-button"]):not([aria-label*="Stop"]):not([aria-label*="停止"]):not([aria-label*="Voice"]):not([aria-label*="语音"]):not([aria-label*="Dictate"]):not([aria-label*="听写"])'],
-      assistant: ['[data-message-author-role="assistant"]'],
+      assistant: [
+        '[data-message-author-role="assistant"]',
+        'article[data-turn="assistant"]',
+        'article[data-testid^="conversation-turn-"]:not([data-turn="user"])',
+        '[data-testid^="conversation-turn-"]',
+        '.agent-turn',
+      ],
       generating: 'button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="停止"]',
       enter: '#prompt-textarea, div.ProseMirror[contenteditable="true"], textarea[data-id], form [contenteditable="true"], main [contenteditable="true"]',
     },
@@ -46,7 +52,10 @@
 
   function assistantNodes(config) {
     for (const selector of config.assistant) {
-      const nodes = [...document.querySelectorAll(selector)];
+      const nodes = [...document.querySelectorAll(selector)].filter(node =>
+        node.getAttribute?.("data-turn") !== "user"
+        && node.getAttribute?.("data-message-author-role") !== "user"
+        && !node.querySelector?.('[data-message-author-role="user"]'));
       if (nodes.length) return nodes;
     }
     return [];
@@ -57,6 +66,7 @@
       if (node.nodeType === 3) return node.nodeValue || "";
       if (node.nodeType !== 1 || !visible(node)) return "";
       const tag = node.tagName.toLowerCase();
+      if (/^(button|svg|style|script|nav|noscript)$/.test(tag) || node.classList?.contains("sr-only")) return "";
       if (tag === "br") return "\n";
       if (tag === "pre") {
         const code = node.querySelector("code");
@@ -78,8 +88,17 @@
   }
 
   function assistantText(node) {
-    // Gemini can expose both a message-content wrapper and its .markdown child. Count the response once.
-    const body = node.matches("model-response") ? node.querySelector("message-content") ?? node.querySelector(".markdown") : node;
+    // Gemini can expose both a message-content wrapper and its .markdown child.
+    // ChatGPT articles can wrap tool-call headers around the actual .markdown reply.
+    let body = node;
+    if (node.matches?.("model-response")) {
+      body = node.querySelector("message-content") ?? node.querySelector(".markdown");
+    } else if (node.matches?.("article, .agent-turn, [data-testid^='conversation-turn-']")) {
+      body = node.querySelector('[data-message-author-role="assistant"] .markdown')
+        ?? node.querySelector('[data-message-author-role="assistant"]')
+        ?? node.querySelector(".markdown")
+        ?? node;
+    }
     return body && visible(body) ? extractMarkdown(body) : "";
   }
 
@@ -166,13 +185,15 @@
 
   async function dispatch(helpers, { seat, prompt, tabUrl, turn_tag, timeoutMs }, run) {
     const config = configs[seat];
-    let conversation = new URL(location.href);
+    const initial = new URL(location.href);
+    const startedFromHome = helpers.isBlankHomeUrl(tabUrl, seat);
+    let conversation = initial;
     if (!helpers.sameConversation(new URL(tabUrl), conversation, seat, false)) {
       return fail("网页已切换会话，未发送触发语");
     }
     const sent = await sendPrompt(helpers, config, prompt, conversation);
     if (!sent.ok) return sent;
-    let { baseline } = sent;
+    let baselineCount = sent.baseline.length;
     const deadline = performance.now() + timeoutMs;
     let progress = { lastText: "", stableTicks: 0 };
     while (performance.now() < deadline) {
@@ -182,7 +203,9 @@
       if (performance.now() >= deadline) break;
       const current = new URL(location.href);
       const nodes = assistantNodes(config);
-      if (!helpers.sameConversation(conversation, current, seat, true) || baseline.some((node, index) => nodes[index] !== node)) {
+      const migrationMode = startedFromHome ? "from_home" : true;
+      if (!helpers.sameConversation(startedFromHome ? initial : conversation, current, seat, migrationMode)
+          || nodes.length < baselineCount) {
         return fail("网页会话或历史回复已变化，未采集草稿");
       }
       conversation = current;
@@ -192,11 +215,11 @@
         run.nudge = undefined;
         const nudged = await sendPrompt(helpers, config, prompt, conversation);
         if (!nudged.ok) return nudged;
-        baseline = nudged.baseline;
+        baselineCount = nudged.baseline.length;
         progress = { lastText: "", stableTicks: 0 };
         continue;
       }
-      progress = helpers.evaluateCaptureProgress({ baselineCount: baseline.length,
+      progress = helpers.evaluateCaptureProgress({ baselineCount,
         currentMessages: nodes.map(assistantText), isGenerating,
         lastText: progress.lastText, stableTicks: progress.stableTicks, requiredStableTicks: 3, turnTag: turn_tag });
       if (progress.state === "ready") return { ok: true, content: progress.content };

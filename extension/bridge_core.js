@@ -6,15 +6,22 @@ export function detectSeatFromUrl(url) {
   return hostname === "gemini.google.com" ? "gemini" : null;
 }
 
+export function isBlankHomeUrl(url, seat) {
+  if (!URL.canParse(url)) return false;
+  const path = new URL(url).pathname.replace(/\/$/, "");
+  return seat === "chatgpt" ? path === "" : seat === "gemini" && path === "/app";
+}
+
 export function sameConversation(before, after, seat, allowMigration) {
   if (before.origin !== after.origin) return false;
   const from = before.pathname.replace(/\/$/, "");
   const to = after.pathname.replace(/\/$/, "");
   if (from === to) return true;
   if (!allowMigration) return false;
-  // The official sites assign a conversation URL when the first prompt is sent.
-  return seat === "chatgpt" ? from === "" && /^\/c\/[^/]+$/.test(to)
-    : from === "/app" && /^\/app\/[^/]+$/.test(to);
+  const isThread = seat === "chatgpt" ? /^\/c\/[^/]+$/.test(to) : /^\/app\/[^/]+$/.test(to);
+  // First-turn chats can jump from home to an optimistic thread ID and then to the final thread ID.
+  if (allowMigration === "from_home") return isThread;
+  return (seat === "chatgpt" ? from === "" : from === "/app") && isThread;
 }
 
 export function normalizeAdminUrl(raw) {

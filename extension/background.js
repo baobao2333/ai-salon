@@ -1,4 +1,4 @@
-import { buildTriggerText, detectSeatFromUrl, normalizeAdminUrl, sameConversation } from "./bridge_core.js";
+import { buildTriggerText, detectSeatFromUrl, isBlankHomeUrl, normalizeAdminUrl, sameConversation } from "./bridge_core.js";
 
 const seats = ["chatgpt", "gemini"];
 const version = chrome.runtime.getManifest().version;
@@ -179,7 +179,8 @@ async function pollSeat(seat, state) {
   if (tab.status === "loading" || tab.pendingUrl) return;
   const pinned = new URL(binding.tabUrl);
   const current = new URL(tab.url);
-  if (!sameConversation(pinned, current, seat, Boolean(run))) {
+  const migrationMode = run?.startedFromHome ? "from_home" : Boolean(run);
+  if (!sameConversation(pinned, current, seat, migrationMode)) {
     const issue = "绑定标签页已切换会话，请返回原会话或重新绑定";
     if (config.lastStatus[seat]?.issue !== issue || (!run && turn)) {
       await reportIssue(seat, issue, run ? undefined : turn?.turn_id);
@@ -270,7 +271,7 @@ async function pollSeat(seat, state) {
     if (outcome.error || !outcome.response.ok) run.outcome ??= outcome;
     return;
   }
-  const pending = { dispatch };
+  const pending = { dispatch, startedFromHome: isBlankHomeUrl(tab.url, seat) };
   active.set(seat, pending);
   void tabMessage(binding.tabId, { type: "DISPATCH_TURN", ...message, tabUrl: tab.url,
     turn_tag: dispatch.turn_tag, timeoutMs: 170000 }).then(outcome => {
