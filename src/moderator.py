@@ -176,6 +176,98 @@ def synthesize_cap_brief(topic, summary_state, published_messages, reason):
     }
 
 
+FOOTER_MARKER = re.compile(r"^\s*(?:\*{0,2})-{2,}\s*SALON\s*-{2,}(?:\*{0,2})\s*$", re.IGNORECASE | re.MULTILINE)
+EMPTY_VALUES = {"", "无", "暂无", "没有", "none", "n/a", "-", "—", "略"}
+
+
+def _clean_item(value):
+    text = (value or "").strip().strip("`*_ ")
+    return "" if text.lower() in EMPTY_VALUES else text[:MAX_TEXT]
+
+
+def parse_structured_footer(content, structured=None):
+    """Extract optional ---SALON--- status footer emitted by ChatGPT/Gemini."""
+    text = content or ""
+    vote = "continue"
+    if isinstance(structured, dict) and structured.get("convergence_vote") in ("continue", "converged"):
+        vote = structured["convergence_vote"]
+    consensus = disagreement = next_question = ""
+    match = FOOTER_MARKER.search(text)
+    if match is None:
+        return {"vote": vote, "consensus": "", "disagreement": "", "next_question": "", "has_footer": False}
+    tail = text[match.end():]
+    for raw_line in tail.splitlines():
+        line = raw_line.strip().lstrip("-*• ").strip()
+        if not line or ":" not in line and "：" not in line:
+            continue
+        key, val = re.split(r"[:：]", line, maxsplit=1)
+        key = key.strip().strip("*` ").lower()
+        val = _clean_item(val)
+        if key in ("状态", "status", "convergence", "结论"):
+            if any(tok in val.lower() for tok in ("可收口", "收口", "结束", "已讲清", "converged")) and "继续" not in val:
+                vote = "converged"
+            else:
+                vote = "continue"
+        elif key in ("共识", "consensus"):
+            consensus = val
+        elif key in ("分歧", "保留分歧", "核心分歧", "disagreement", "disagreements"):
+            disagreement = val
+        elif key in ("下一问", "追问", "追问对方", "问题", "next", "next_question"):
+            next_question = val
+    return {
+        "vote": vote, "consensus": consensus, "disagreement": disagreement,
+        "next_question": next_question, "has_footer": True,
+    }
+
+
+def _merge_unique(existing, addition):
+    items = list(existing)
+    if addition and addition not in items:
+        items.append(addition)
+    return items[-MAX_ITEMS:]
+
+
+class DirectModerator:
+    """Zero-LLM deterministic evaluator driven directly by ChatGPT & Gemini's formatted footers."""
+
+    def evaluate(self, topic, turn, public_messages, _meta_messages, *, valid_seqs):
+        other_seat = SEATS[1 - SEATS.index(turn["assignee"])]
+        parsed = parse_structured_footer(turn.get("draft_content"), turn.get("draft_structured"))
+        current = topic["summary_state"]
+        rolling = {
+            "consensus": _merge_unique(current.get("consensus", []), parsed["consensus"]),
+            "disagreements": _merge_unique(current.get("disagreements", []), parsed["disagreement"]),
+            "open_questions": _merge_unique(current.get("open_questions", []), parsed["next_question"]),
+        }
+        other_msg = next((m for m in reversed(public_messages) if m["author"] == other_seat), None)
+        other_vote = "continue"
+        if other_msg is not None:
+            other_vote = parse_structured_footer(other_msg.get("content"), other_msg.get("structured"))["vote"]
+
+        if parsed["vote"] == "converged" and other_vote == "converged" and topic["auto_config"]["allow_moderator_closure"]:
+            brief = synthesize_cap_brief(topic, rolling, public_messages + [{"seq": 0}],
+                                         "双方均确认核心论点与分歧已讲清，自然收口。")
+            return {
+                "decision": "publish_and_converge",
+                "reason": "ChatGPT 与 Gemini 均已标明可收口，保留共识与分歧进入确认。",
+                "rolling_summary": rolling,
+                "final_brief": brief,
+            }
+
+        if parsed["next_question"]:
+            focus = f"对方在上一条中重点追问：「{parsed['next_question']}」。请先阅读对方最新发言并直接回应。"
+        elif parsed["vote"] == "converged":
+            focus = "对方认为核心论点与分歧已基本讲清并建议收口。请阅读对方最新发言：如有补充反驳请继续提出；若你也认可已讲清，请在末尾小结标明「状态: 可收口」。"
+        else:
+            focus = "请阅读对方刚发布的最新发言，正面回应其中的具体论点、依据或分歧。"
+        return {
+            "decision": "publish_and_continue",
+            "reason": "直接发布本轮发言并交替交给另一方回应。",
+            "rolling_summary": rolling,
+            "next_turn": {"assignee": other_seat, "focus_instruction": focus, "cited_seqs": []},
+        }
+
+
 class Moderator:
     def __init__(self, runner=None, *, timeout_sec=TIMEOUT_SEC):
         self.runner = runner

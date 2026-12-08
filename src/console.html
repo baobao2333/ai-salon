@@ -238,7 +238,10 @@ const initials = { human: '你', chatgpt: 'GP', gemini: 'Ge', moderator: '主' }
 const inFlight = new Set(['queued', 'dispatched', 'read_acked', 'draft_received']);
 const fmt = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const timeText = iso => fmt.format(new Date(iso));
-const cleanText = text => String(text ?? '').replace(/^\[TURN-\d{2}-[0-9A-F]{4}\]\s*\r?\n?/, '');
+const cleanText = text => String(text ?? '')
+  .replace(/^\[TURN-\d{2}-[0-9A-F]{4}\]\s*\r?\n?/, '')
+  .replace(/\r?\n\s*(?:\*{0,2})-{2,}\s*SALON\s*-{2,}(?:\*{0,2})[\s\S]*$/i, '')
+  .trim();
 const linesOf = text => text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 const el = (tag, text = '', cls = '') => {
   const n = document.createElement(tag);
@@ -492,7 +495,7 @@ function render() {
     let text = `${who} 准备发言…`;
     if (activeTurn.status === 'dispatched') text = `已通知 ${who}，正在读取上下文…`;
     else if (activeTurn.status === 'read_acked') text = `${who} 已看到最新发言，正在思考并输入…`;
-    else if (activeTurn.status === 'draft_received') text = `主持人正在整理 ${who} 的发言并衔接下一位…`;
+    else if (activeTurn.status === 'draft_received') text = `正在整理 ${who} 的发言并交给下一位…`;
     const bar = el('div', '', 'activity');
     bar.append(el('span', '', 'pulse'), el('span', text));
     nodes.push(bar);

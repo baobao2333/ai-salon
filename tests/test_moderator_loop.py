@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from moderator import Moderator, ModeratorError, build_moderator_prompt, build_pi_command, parse_moderator_output
+from moderator import DirectModerator, Moderator, ModeratorError, build_moderator_prompt, build_pi_command, parse_moderator_output, parse_structured_footer
 from orchestrator import Orchestrator
 from salon_store import ROOT, SalonError, Store
 
@@ -85,6 +85,43 @@ class ModeratorTest(unittest.TestCase):
         for raw in raws:
             with self.subTest(raw=raw), self.assertRaises(ModeratorError):
                 parse_moderator_output(raw, valid_seqs={1, 8}, other_seat="gemini")
+
+    def test_direct_moderator_parses_footer_alternates_and_converges_on_mutual_agreement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "salon.sqlite3")
+            store.initialize()
+            topic = store.create_topic("直连收敛测试", "验证双方格式化小结驱动收敛", ["不调用第三模型"],
+                                       auto_config={"max_rounds": 6})
+            loop = Orchestrator(store)
+            self.assertIsInstance(loop.moderator, DirectModerator)
+            loop.start_loop(topic["topic_id"], first_seat="chatgpt")
+            # Round 1: ChatGPT omits footer -> still publishes cleanly and hands off to Gemini!
+            p1 = store.get_turn_packet("chatgpt")
+            store.submit_draft(p1["turn_id"], p1["dispatch_nonce"], "chatgpt",
+                               f"{p1['turn_tag']}\n这是没有带小结的正常正文。", "web_bridge")
+            r1 = loop.tick()
+            self.assertEqual((r1["action"], r1["next_assignee"]), ("advanced", "gemini"))
+            # Round 2: Gemini proposes closure with preserved disagreement -> hands off to ChatGPT to confirm.
+            p2 = store.get_turn_packet("gemini")
+            store.submit_draft(p2["turn_id"], p2["dispatch_nonce"], "gemini",
+                               f"{p2['turn_tag']}\n我赞同就业入口收缩，但不同意全面减工时。\n"
+                               "---SALON---\n状态: 可收口\n共识: AI 会压缩初级白领招聘入口\n"
+                               "分歧: 是否采用强制缩短工时\n下一问: 无", "web_bridge")
+            r2 = loop.tick()
+            self.assertEqual((r2["action"], r2["next_assignee"]), ("advanced", "chatgpt"))
+            # Round 3: ChatGPT also marks 可收口 -> converges immediately preserving disagreements!
+            p3 = store.get_turn_packet("chatgpt")
+            store.submit_draft(p3["turn_id"], p3["dispatch_nonce"], "chatgpt",
+                               f"{p3['turn_tag']}\n双方分歧已经非常清楚，保留即可。\n"
+                               "---SALON---\n状态：可收口\n共识：无\n分歧：财政中性下应优先兜底还是补贴工时\n下一问：无",
+                               "web_bridge")
+            r3 = loop.tick()
+            self.assertEqual(r3["action"], "converged")
+            final_topic = store.get_topic(topic["topic_id"])
+            self.assertEqual(final_topic["phase"], "awaiting_approval")
+            self.assertIn("AI 会压缩初级白领招聘入口", final_topic["summary_state"]["consensus"])
+            self.assertEqual(len(final_topic["summary_state"]["disagreements"]), 2)
+            self.assertEqual(final_topic["auto_config"]["auto_loop"], False)
 
 
 class LoopTest(unittest.TestCase):

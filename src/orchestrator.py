@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import time
 
-from moderator import Moderator, ModeratorError, synthesize_cap_brief
+from moderator import DirectModerator, Moderator, ModeratorError, synthesize_cap_brief
 from salon_store import ROOT, SEATS, SalonError, Store, show
 
 IN_FLIGHT = ("queued", "dispatched", "read_acked", "draft_received")
@@ -39,7 +39,12 @@ def _active_public_messages(state):
 class Orchestrator:
     def __init__(self, store, moderator=None):
         self.store = store
-        self.moderator = Moderator() if moderator is None else moderator
+        if moderator is not None:
+            self.moderator = moderator
+        elif os.environ.get("SALON_USE_EXTERNAL_MODERATOR") == "1" or os.environ.get("SALON_MODERATOR_CMD"):
+            self.moderator = Moderator()
+        else:
+            self.moderator = DirectModerator()
         # The supervisor, foreground runner and manual tick share this lock. SQLite keeps its own locks.
         self._loop_lock = store.path.with_suffix(".loop.lock")
 
