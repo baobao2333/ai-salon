@@ -363,14 +363,45 @@ def launch_agent_plist():
     }
 
 
-def autostart(action):
-    plist = Path(os.environ.get("SALON_LAUNCHD_PLIST", Path.home() / "Library/LaunchAgents" /
-                               f"{LAUNCHD_LABEL}.plist")).expanduser().absolute()
-    domain = f"gui/{os.getuid()}"
+def launch_agent_path():
+    default = Path.home() / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+    return Path(os.environ.get("SALON_LAUNCHD_PLIST", default)).expanduser().absolute()
 
-    def launchctl(*args, quiet=False):
-        output = subprocess.DEVNULL if quiet else None
-        return subprocess.run(["/bin/launchctl", *args], check=False, stdout=output, stderr=output).returncode
+
+def launchctl(*args, quiet=False):
+    output = subprocess.DEVNULL if quiet else None
+    return subprocess.run(["/bin/launchctl", *args], check=False, stdout=output, stderr=output).returncode
+
+
+def start_supervisor(local):
+    message = "Salon startup timed out. See runtime/service.log."
+    if not local:
+        plist = launch_agent_path()
+        target = f"gui/{os.getuid()}/{LAUNCHD_LABEL}"
+        if (plist.is_file() and plistlib.loads(plist.read_bytes()).get("WorkingDirectory") == str(ROOT)
+                and launchctl("print", target, quiet=True) == 0):
+            if launchctl("kickstart", target):
+                raise RuntimeError(f"Could not start {LAUNCHD_LABEL}.")
+            return wait_until(status, 52, message)
+
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    with (RUNTIME / "service.log").open("ab") as stream:
+        child = subprocess.Popen([
+            sys.executable, str(Path(__file__).resolve()), "supervise", *(["--local"] if local else []),
+        ], stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, start_new_session=True, cwd=ROOT)
+
+    def started():
+        if value := status():
+            return value
+        ensure_running(child, "AI Salon")
+        return None
+
+    return wait_until(started, 52, message)
+
+
+def autostart(action):
+    plist = launch_agent_path()
+    domain = f"gui/{os.getuid()}"
 
     def loaded():
         return launchctl("print", f"{domain}/{LAUNCHD_LABEL}", quiet=True) == 0
@@ -418,20 +449,7 @@ def main():
         elif args.action == "start":
             mode = "local" if args.local else "https"
             if active is None:
-                RUNTIME.mkdir(mode=0o700, exist_ok=True)
-                with (RUNTIME / "service.log").open("ab") as stream:
-                    child = subprocess.Popen([
-                        sys.executable, str(Path(__file__).resolve()), "supervise",
-                        *(["--local"] if args.local else []),
-                    ], stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, start_new_session=True, cwd=ROOT)
-
-                def started():
-                    if value := status():
-                        return value
-                    ensure_running(child, "AI Salon")
-                    return None
-
-                active = wait_until(started, 52, "Salon startup timed out. See runtime/service.log.")
+                active = start_supervisor(args.local)
             if active["mode"] != mode:
                 raise RuntimeError(f"Active mode is {active['mode']}. Stop it before changing mode.")
             print(active["url"])

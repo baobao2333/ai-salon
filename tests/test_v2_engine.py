@@ -542,6 +542,46 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(commands, ["bootout", "print", "bootstrap", "print", "print", "bootout", "print",
                                         "bootout", "print", "print", "print"])
 
+    def test_start_after_stop_respects_launch_agent_ownership_and_local_mode(self):
+        for local, owner, loaded, actions in (
+            (False, "current", True, ["print", "kickstart"]),
+            (True, "current", True, []),
+            (False, "other", True, []),
+            (False, "missing", True, []),
+            (False, "current", False, ["print"]),
+        ):
+            with self.subTest(local=local, owner=owner, loaded=loaded), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                plist = root / "test.plist"
+                if owner != "missing":
+                    workdir = root if owner == "current" else root / "other"
+                    plist.write_bytes(plistlib.dumps({"WorkingDirectory": str(workdir)}))
+                target = f"gui/{os.getuid()}/com.local.ai-salon"
+                active = {"pid": 12345}
+                started = {"mode": "local" if local else "https", "url": "https://salon.example/mcp"}
+                with patch.dict(os.environ, {"SALON_LAUNCHD_PLIST": str(plist)}), \
+                        patch.multiple(runtime, ROOT=root, RUNTIME=root / "runtime"), \
+                        patch.object(runtime, "status", side_effect=[active, None, None, started]), \
+                        patch.object(runtime.os, "umask"), patch.object(runtime.os, "kill") as kill, \
+                        patch.object(runtime.subprocess, "run", return_value=runtime.subprocess.CompletedProcess(
+                            [], 0 if loaded else 1)) as launchctl, \
+                        patch.object(runtime.subprocess, "Popen") as popen, patch("builtins.print") as output:
+                    with patch.object(sys, "argv", ["runtime.py", "stop"]):
+                        runtime.main()
+                    kill.assert_called_once_with(active["pid"], signal.SIGTERM)
+                    flags = ["--local"] if local else []
+                    with patch.object(sys, "argv", ["runtime.py", "start", *flags]):
+                        runtime.main()
+                    self.assertEqual([call.args[0] for call in launchctl.call_args_list],
+                                     [["/bin/launchctl", action, target] for action in actions])
+                    if "kickstart" in actions:
+                        popen.assert_not_called()
+                    else:
+                        popen.assert_called_once()
+                        self.assertEqual(popen.call_args.args[0],
+                                         [sys.executable, str(Path(runtime.__file__).resolve()), "supervise", *flags])
+                    output.assert_called_with(started["url"])
+
     def test_mcpx_home_is_relative_to_checkout_for_short_socket_address(self):
         root = Path("/checkout") / ("deep-" * 24)
         work = root / "runtime"
@@ -792,6 +832,7 @@ class GatewayOAuthTest(unittest.TestCase):
                 ({**base, "client_id": "public"}, basic, 401, "invalid_client"),
                 ({**base, "client_id": "basic+id:1", "client_secret": self.clients["basic+id:1"][1]}, None, 401, "invalid_client"),
                 ({**base, "client_id": "public"}, "Basic %%%", 401, "invalid_client"),
+                ({**base, "client_id": "public"}, "Basic \xe9", 401, "invalid_client"),
                 ({**base, "client_id": "public"}, "Basic cHVibGlj", 401, "invalid_client"),
                 ({**base, "client_id": "public", "client_secret": "bad"}, None, 401, "invalid_client"),
                 ({**base, "client_id": "unknown"}, None, 401, "invalid_client"),

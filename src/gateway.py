@@ -489,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(pair) != 2:
                     return None
                 basic_id, secret = (unquote_plus(part, errors="strict") for part in pair)
-            except (binascii.Error, UnicodeDecodeError):
+            except ValueError:
                 return None
             if client_id is not None and client_id != basic_id:
                 return None
