@@ -72,7 +72,8 @@ flowchart TB
   - **备选：Cloudflare Named Tunnel**——适合已有自定义域名，通过 `SALON_PUBLIC_URL` + `SALON_TUNNEL_TOKEN`（经环境变量 `TUNNEL_TOKEN` 传递，不出现在进程命令行参数中）或 `SALON_TUNNEL_NAME` 接入。
   - **零配置兜底**：未配置固定隧道时自动回退临时 Cloudflare 隧道，开箱即用。
 - **反代协议兼容与防走私**：Tailscale Funnel 等反向代理在将公网 HTTP/2 请求转为上游 HTTP/1.1 时会使用 `Transfer-Encoding: chunked`。本地 `Gateway` 原生支持有界分块读取（`64KB` 请求体上限，同时拒绝 `Transfer-Encoding` 与 `Content-Length` 共存的请求走私）。
-- **隔离运行与 OAuth 密钥持久化**：每个仓库实例通过相对路径 `MCPX_HOME=runtime/mcpx` 运行独立的 `mcpx` 进程与短路径 Unix Socket；OAuth 密码与签名密钥持久化在 `runtime/mcpx/secrets.json`（`0600`），管理令牌持久化在 `runtime/admin-token`（`0600`）。服务重启后，ChatGPT / Gemini 网页里的连接器地址与授权状态继续有效。
+- **隔离运行与 OAuth 密钥持久化**：每个仓库实例通过相对路径 `MCPX_HOME=runtime/mcpx` 运行独立的 `mcpx` 进程与短路径 Unix Socket；OAuth 密码与签名密钥持久化在 `runtime/mcpx/secrets.json`（`0600`），管理令牌持久化在 `runtime/admin-token`（`0600`）。
+- **跨重启刷新**：保持固定 HTTPS 入口时，经新版网关签发的刷新令牌可在 Salon 和 MCPX 重启后继续使用。网关仅将令牌的 SHA-256 摘要与授权信息写入 `runtime/mcpx/oauth-refresh.json`（`0600`）；刷新时会轮换令牌；同一进程内 30 秒内重试可取回仍有效的后继令牌，超出宽限期复用仍未过期的旧令牌会撤销整个令牌族。旧版连接器需要重新授权一次以领取持久刷新令牌。默认访问令牌有效 7 天（`SALON_TOKEN_TTL`，60–604800 秒），刷新令牌有效期每次轮换重置为 90 天（`SALON_REFRESH_TTL`，至少 60 秒）。
 
 ### 2. 零第三方模型的确定性编排（`DirectModerator`）
 
@@ -162,11 +163,16 @@ tailscale funnel status   # 获取你的永久域名，例如 https://<your-host
 ./salon start                 # 启动后台服务（默认 HTTPS 隧道模式；加 --local 仅回环测试）
 ./salon stop                  # 优雅停止服务与子进程
 ./salon status                # 查看运行状态、公网 MCP 地址与本机控制台地址
+./salon autostart install     # macOS：安装并启动当前用户的 LaunchAgent
+./salon autostart status      # 查看 LaunchAgent 是否已安装、加载以及 Salon 是否在运行
+./salon autostart uninstall   # 卸载 LaunchAgent，取消登录自启
 ./salon config-tunnel         # 查看当前固定隧道配置（加 --clear 恢复临时隧道）
 ./salon access-code           # 在终端打印 OAuth 授权码
 ./salon admin-token           # 在终端打印本机控制台与扩展管理令牌
 ./salon audit                 # 查看本机审计日志
 ```
+
+在 macOS 图形会话中安装自启。LaunchAgent 使用 `./salon config-tunnel` 保存的固定入口配置，不继承安装终端临时设置的变量。异常退出会自动重启；`./salon stop` 正常退出后会保持停止，下次登录再启动。日志写入 `runtime/service.log`。
 
 ---
 

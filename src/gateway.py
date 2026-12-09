@@ -1,14 +1,22 @@
-"""Expose participant tools; delegate OAuth to isolated MCPX."""
+"""Expose participant tools and persist refresh grants for isolated MCPX OAuth."""
 
 import base64
+import binascii
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import os
+from pathlib import Path
 import re
-from urllib.parse import parse_qs, urlsplit
+import secrets
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from time import time
+from urllib.parse import parse_qs, unquote_plus, urlsplit
 
 from salon_store import ROOM, SalonError
 
@@ -33,6 +41,24 @@ CURSOR_FIELDS = {
 }
 TOKEN_PATTERN = re.compile(r"Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 LOGGER = logging.getLogger("salon")
+DEFAULT_TOKEN_TTL = 604800
+DEFAULT_REFRESH_TTL = 7776000
+
+
+def digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def jwt_segment(value):
+    return base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def jwt_json(segment):
+    return json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+
+
+def jwt_signature(secret, message):
+    return jwt_segment(hmac.digest(secret, message.encode("ascii"), "sha256"))
 
 
 def tool(name, description, properties, required, *, read_only=True):
@@ -90,20 +116,34 @@ def callback_platform(uri):
 
 
 class Gateway(ThreadingHTTPServer):
-    def __init__(self, address, store, runtime, *, enable_mcp_write=False):
+    def __init__(self, address, store, runtime, *, enable_mcp_write=False, grace_seconds=30):
         super().__init__(address, Handler)
         self.store = store
         self.runtime = runtime
         self.enable_mcp_write = enable_mcp_write
+        self.grace_seconds = grace_seconds
+        self.refresh_path = runtime / "mcpx" / "oauth-refresh.json"
+        self.refresh_lock = Lock()
+        self.refresh_grants = {}
+        self.refresh_grace = {}
 
     def tools(self):
         return {name: policy for name, policy in TOOLS.items()
                 if name != "submit_turn_reply" or self.enable_mcp_write}
 
-    def configure(self, issuer, upstream_port, audit):
+    def configure(self, issuer, upstream_port, audit, *, token_secret=None,
+                  token_ttl=DEFAULT_TOKEN_TTL, refresh_ttl=DEFAULT_REFRESH_TTL):
         self.issuer = issuer
         self.upstream_port = upstream_port
         self.audit = audit
+        self.token_secret = token_secret
+        self.token_ttl = token_ttl
+        self.refresh_ttl = refresh_ttl
+        if token_secret is not None:
+            try:
+                self.refresh_grants = json.loads(self.refresh_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                self.refresh_grants = {}
 
     def upstream(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.upstream_port, timeout=6)
@@ -117,17 +157,117 @@ class Gateway(ThreadingHTTPServer):
         finally:
             connection.close()
 
-    def platform(self, subject):
+    def allowed_client(self, client_id):
         try:
             clients = json.loads((self.runtime / "mcpx" / "oauth-clients.json").read_text())["clients"]
         except FileNotFoundError:
-            return None
+            return None, None
         for client in clients:
-            if client["ClientID"] == subject:
+            if client["ClientID"] == client_id:
                 platforms = {callback_platform(uri) for uri in client["RedirectURIs"]}
-                if len(platforms) == 1:
-                    return platforms.pop()
+                if len(platforms) == 1 and None not in platforms:
+                    return client, platforms.pop()
+        return None, None
+
+    def platform(self, subject):
+        return self.allowed_client(subject)[1]
+
+    def verified_claims(self, token, client_id, now):
+        if not isinstance(token, str) or not TOKEN_PATTERN.fullmatch("Bearer " + token):
+            return None
+        header, payload, signature = token.split(".")
+        if not hmac.compare_digest(jwt_signature(self.token_secret, f"{header}.{payload}"), signature):
+            return None
+        try:
+            header, claims = jwt_json(header), jwt_json(payload)
+        except (binascii.Error, json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        if (isinstance(header, dict) and header.get("alg") == "HS256" and isinstance(claims, dict)
+                and claims.get("iss") == self.issuer and claims.get("aud") == self.issuer + "/mcp"
+                and claims.get("sub") == claims.get("client_id") == client_id
+                and isinstance(claims.get("scope"), str)
+                and type(claims.get("iat")) is int and type(claims.get("exp")) is int
+                and claims["iat"] <= now < claims["exp"]):
+            return claims
         return None
+
+    def persist_refresh_grants(self, grants, now):
+        # Retain rotated records while the family lives so replays can be detected.
+        families = {grant["family_id"] for grant in grants.values() if grant["expires_at"] > now}
+        grants = {key: grant for key, grant in grants.items() if grant["family_id"] in families}
+        with NamedTemporaryFile(dir=self.refresh_path.parent, mode="w", encoding="utf-8", delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                json.dump(grants, stream)
+                stream.close()
+                temp.chmod(0o600)
+                os.replace(temp, self.refresh_path)
+            finally:
+                temp.unlink(missing_ok=True)
+        self.refresh_grants = grants
+        self.refresh_grace = {
+            key: token for key, token in self.refresh_grace.items()
+            if key in grants and now <= grants[key]["rotated_at"] + self.grace_seconds
+        }
+
+    def issue_refresh(self, claims, now):
+        token = secrets.token_urlsafe(32)
+        grant = {key: claims[key] for key in ("client_id", "sub", "aud", "iss", "scope")}
+        grant.update(family_id=secrets.token_hex(16), expires_at=now + self.refresh_ttl,
+                     rotated_at=None, replaced_by=None)
+        with self.refresh_lock:
+            self.persist_refresh_grants({**self.refresh_grants, digest(token): grant}, now)
+        return token
+
+    def exchange_refresh(self, client_id, params):
+        token = params.get("refresh_token")
+        if not token:
+            return 400, {"error": "invalid_request"}
+        key = digest(token)
+        invalid_grant = (400, {"error": "invalid_grant"})
+        with self.refresh_lock:
+            now = time()
+            grant = self.refresh_grants.get(key)
+            if (grant is None or grant["expires_at"] <= now or grant["client_id"] != client_id
+                    or grant["iss"] != self.issuer or params.get("resource", grant["aud"]) != grant["aud"]):
+                return invalid_grant
+            scope = grant["scope"]
+            if "scope" in params:
+                requested = params["scope"].split(" ")
+                if "" in requested or not set(requested).issubset(scope.split(" ")):
+                    return 400, {"error": "invalid_scope"}
+                scope = params["scope"]
+            if grant["rotated_at"] is not None:
+                if now > grant["rotated_at"] + self.grace_seconds:
+                    self.persist_refresh_grants({k: v for k, v in self.refresh_grants.items()
+                                                 if v["family_id"] != grant["family_id"]}, now)
+                    return invalid_grant
+                next_token = self.refresh_grace.get(key)
+                if next_token is None:
+                    return invalid_grant
+                successor = self.refresh_grants[grant["replaced_by"]]
+                if successor["rotated_at"] is not None or successor["expires_at"] <= now:
+                    return invalid_grant
+            else:
+                next_token = secrets.token_urlsafe(32)
+                next_key = digest(next_token)
+                self.persist_refresh_grants({
+                    **self.refresh_grants,
+                    key: {**grant, "rotated_at": now, "replaced_by": next_key},
+                    next_key: {**grant, "expires_at": now + self.refresh_ttl},
+                }, now)
+                self.refresh_grace[key] = next_token
+            return 200, self.refresh_response(grant, scope, now, next_token)
+
+    def refresh_response(self, grant, scope, now, next_token):
+        claims = {key: grant[key] for key in ("iss", "aud", "sub", "client_id")}
+        claims.update(iat=int(now), exp=int(now) + self.token_ttl, scope=scope)
+        message = ".".join(jwt_segment(json.dumps(part, separators=(",", ":")).encode("utf-8"))
+                           for part in ({"alg": "HS256", "typ": "JWT"}, claims))
+        return {
+            "access_token": f"{message}.{jwt_signature(self.token_secret, message)}",
+            "token_type": "Bearer", "expires_in": self.token_ttl, "scope": scope, "refresh_token": next_token,
+        }
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -268,14 +408,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_data(400)
             if params.get("resource", [self.server.issuer + "/mcp"]) != [self.server.issuer + "/mcp"]:
                 return self.send_data(400)
+        grant_type = None
         if path.endswith("/token"):
-            params = parse_qs(body.decode())
-            client_id = params.get("client_id", [""])[0]
-            basic = self.headers.get("Authorization", "")
-            if basic.startswith("Basic "):
-                client_id = base64.b64decode(basic[6:], validate=True).decode().split(":", 1)[0]
-            if not self.server.platform(client_id):
+            params = self.token_params(body)
+            if params is None:
+                return self.send_json(400, {"error": "invalid_request"})
+            client_id = self.authenticate_client(params)
+            if client_id is None:
                 return self.send_json(401, {"error": "invalid_client"})
+            grant_type = params.get("grant_type")
+            if grant_type == "refresh_token" and self.server.token_secret is not None:
+                status, value = self.server.exchange_refresh(client_id, params)
+                LOGGER.info("oauth method=%s endpoint=%s status=%d", self.command, path, status)
+                return self.send_json(status, value)
         headers = {key: self.headers[key] for key in ("Authorization", "Content-Type") if key in self.headers}
         # Never pass forwarded origin/host or cookies through to MCPX.
         status, received, payload = self.server.upstream(self.command, self.path, body, headers)
@@ -284,6 +429,23 @@ class Handler(BaseHTTPRequestHandler):
             # This pilot uses MCPX DCR with platform callback attribution.
             value.pop("client_id_metadata_document_supported", None)
             payload = json.dumps(value).encode()
+        if path.endswith("/register") and status == 201:
+            value = self.response_object(payload)
+            if value is not None:
+                grants = value.get("grant_types")
+                if isinstance(grants, list) and "refresh_token" not in grants:
+                    grants.append("refresh_token")
+                    payload = json.dumps(value).encode()
+        if grant_type == "authorization_code" and status == 200 and self.server.token_secret is not None:
+            value = self.response_object(payload)
+            if value is not None:
+                refresh_token = value.get("refresh_token")
+                if isinstance(refresh_token, str) and refresh_token:
+                    now = time()
+                    claims = self.server.verified_claims(value.get("access_token"), client_id, now)
+                    if claims is not None:
+                        value["refresh_token"] = self.server.issue_refresh(claims, now)
+                        payload = json.dumps(value).encode()
         response_headers = {
             key: value for key, value in received.items()
             if key.lower() in {"content-type", "location", "www-authenticate"}
@@ -293,6 +455,53 @@ class Handler(BaseHTTPRequestHandler):
         # Preserve it for the form's same-origin POST only.
         policy = "same-origin" if path == "/mcp/oauth/authorize" and self.command == "GET" else "no-referrer"
         self.send_data(status, payload, response_headers, referrer_policy=policy)
+
+    @staticmethod
+    def response_object(payload):
+        try:
+            value = json.loads(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def token_params(self, body):
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            return None
+        try:
+            params = parse_qs(body.decode(), keep_blank_values=True, errors="strict")
+        except UnicodeDecodeError:
+            return None
+        if any(len(values) > 1 for values in params.values()):
+            return None
+        return {key: values[0] for key, values in params.items()}
+
+    def authenticate_client(self, params):
+        authorization = self.headers.get_all("Authorization", [])
+        client_id = params.get("client_id")
+        secret = params.get("client_secret", "")
+        method = "client_secret_post" if secret else "none"
+        if authorization:
+            scheme, _, encoded = authorization[0].partition(" ")
+            if len(authorization) != 1 or scheme.lower() != "basic" or "client_secret" in params:
+                return None
+            try:
+                pair = base64.b64decode(encoded, validate=True).decode().split(":", 1)
+                if len(pair) != 2:
+                    return None
+                basic_id, secret = (unquote_plus(part, errors="strict") for part in pair)
+            except (binascii.Error, UnicodeDecodeError):
+                return None
+            if client_id is not None and client_id != basic_id:
+                return None
+            client_id, method = basic_id, "client_secret_basic"
+        if not client_id:
+            return None
+        client, _ = self.server.allowed_client(client_id)
+        if client is None or client["TokenEndpointAuthMethod"] != method:
+            return None
+        if method != "none" and (not secret or not hmac.compare_digest(digest(secret), client["SecretDigest"])):
+            return None
+        return client_id
 
     def handle_mcp(self, body):
         auth = self.headers.get("Authorization", "")

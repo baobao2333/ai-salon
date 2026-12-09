@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import plistlib
 import re
 import secrets
 import signal
@@ -18,7 +19,7 @@ import time
 from urllib.parse import urlsplit
 
 from admin_api import AdminServer
-from gateway import Gateway
+from gateway import DEFAULT_REFRESH_TTL, DEFAULT_TOKEN_TTL, Gateway
 from moderator import TIMEOUT_SEC as MODERATOR_TIMEOUT_SEC
 from orchestrator import Orchestrator, positive_interval
 from salon_store import ROOT, Store
@@ -32,6 +33,7 @@ TUNNEL_CONFIG = RUNTIME / "tunnel.json"
 AUDIT = RUNTIME / "audit.jsonl"
 DEFAULT_BIN = Path.home() / "Library/Application Support/ArrowMcpxSource/bin"
 TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+LAUNCHD_LABEL = "com.local.ai-salon"
 
 
 def atomic_write(path, text):
@@ -140,6 +142,22 @@ def effective_env(env):
     return merged
 
 
+def oauth_ttls(env):
+    def ttl(key, default, maximum=None):
+        bounds = "at least 60" if maximum is None else f"between 60 and {maximum}"
+        message = f"{key} must be an integer {bounds}."
+        try:
+            value = int(env.get(key, default))
+        except ValueError as exc:
+            raise RuntimeError(message) from exc
+        if value < 60 or (maximum is not None and value > maximum):
+            raise RuntimeError(message)
+        return value
+
+    return (ttl("SALON_TOKEN_TTL", DEFAULT_TOKEN_TTL, DEFAULT_TOKEN_TTL),
+            ttl("SALON_REFRESH_TTL", DEFAULT_REFRESH_TTL))
+
+
 def resolve_gateway_port(local, env):
     # Remotely managed or external tunnels (e.g. Tailscale Funnel) need a fixed origin port.
     external = not local and env.get("SALON_EXTERNAL_TUNNEL") == "1"
@@ -218,6 +236,7 @@ def serve(local):
         store = Store(db_path)
         store.seed()
         env = effective_env(os.environ)
+        token_ttl, refresh_ttl = oauth_ttls(env)
         mcp_write_enabled = env.get("SALON_ENABLE_MCP_WRITE") == "1"
         gateway_port = resolve_gateway_port(local, env)
         admin_port = int(env.get("SALON_ADMIN_PORT", "0"))
@@ -250,7 +269,7 @@ def serve(local):
                 },
                 "auth": {"mode": "oauth", "oauth": {
                     "server_url": issuer, "password": oauth["password"],
-                    "token_secret": oauth["token_secret"], "token_ttl": 28800,
+                    "token_secret": oauth["token_secret"], "token_ttl": token_ttl,
                 }},
                 "security": {
                     "commands": {"default": "deny", "deny": [".*"]},
@@ -261,7 +280,8 @@ def serve(local):
             })
             mcpx = spawn_mcpx()
             children.append(mcpx)
-            server.configure(issuer, upstream_port, audit)
+            server.configure(issuer, upstream_port, audit, token_secret=bytes.fromhex(oauth["token_secret"]),
+                             token_ttl=token_ttl, refresh_ttl=refresh_ttl)
 
             def ready():
                 ensure_running(mcpx, "MCPX")
@@ -319,18 +339,79 @@ def interrupt(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def stop_supervisor(active):
+    if active:
+        os.kill(active["pid"], signal.SIGTERM)
+        wait_until(lambda: status() is None, MODERATOR_TIMEOUT_SEC + 12,
+                   "Salon did not stop. See runtime/service.log.")
+
+
+def launch_agent_plist():
+    path = dict.fromkeys((str(Path(sys.executable).parent), "/usr/local/bin", "/opt/homebrew/bin",
+                          "/usr/bin", "/bin", "/usr/sbin", "/sbin"))
+    log = str(RUNTIME / "service.log")
+    return {
+        "Label": LAUNCHD_LABEL,
+        "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "supervise"],
+        "WorkingDirectory": str(ROOT),
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 5,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+        "EnvironmentVariables": {"PATH": ":".join(path)},
+    }
+
+
+def autostart(action):
+    plist = Path(os.environ.get("SALON_LAUNCHD_PLIST", Path.home() / "Library/LaunchAgents" /
+                               f"{LAUNCHD_LABEL}.plist")).expanduser().absolute()
+    domain = f"gui/{os.getuid()}"
+
+    def launchctl(*args, quiet=False):
+        output = subprocess.DEVNULL if quiet else None
+        return subprocess.run(["/bin/launchctl", *args], check=False, stdout=output, stderr=output).returncode
+
+    def loaded():
+        return launchctl("print", f"{domain}/{LAUNCHD_LABEL}", quiet=True) == 0
+
+    if action == "install":
+        RUNTIME.mkdir(mode=0o700, exist_ok=True)
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(plist, plistlib.dumps(launch_agent_plist()).decode("utf-8"))
+        # Release the service lock before launchd starts a new supervisor.
+        stop_supervisor(status())
+    if action in ("install", "uninstall"):
+        if launchctl("bootout", domain, str(plist), quiet=True) and loaded():
+            raise RuntimeError(f"Could not unload {LAUNCHD_LABEL}.")
+    if action == "install":
+        if launchctl("bootstrap", domain, str(plist)):
+            raise RuntimeError(f"Could not load {LAUNCHD_LABEL}. Run from a macOS GUI login session.")
+        wait_until(status, 52, "Salon startup timed out. See runtime/service.log.")
+    elif action == "uninstall":
+        plist.unlink(missing_ok=True)
+    print(json.dumps({"label": LAUNCHD_LABEL, "plist_path": str(plist), "installed": plist.is_file(),
+                      "loaded": loaded(), "running": status() is not None}))
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="AI Salon service control")
     parser.add_argument("action", choices=["start", "supervise", "stop", "status", "audit",
-                                           "access-code", "admin-token", "config-tunnel"])
+                                           "access-code", "admin-token", "config-tunnel", "autostart"])
+    parser.add_argument("autostart_action", nargs="?", choices=["install", "uninstall", "status"])
     parser.add_argument("--local", action="store_true", help="Use loopback only, without Cloudflare")
     parser.add_argument("--public-url", help="Fixed HTTPS origin for external tunnel (e.g. Tailscale Funnel)")
     parser.add_argument("--gateway-port", type=int, default=8787, help="Local gateway port for fixed tunnel (default 8787)")
     parser.add_argument("--admin-port", type=int, default=49832, help="Local admin console port (default 49832)")
     parser.add_argument("--clear", action="store_true", help="Remove saved external tunnel configuration")
     args = parser.parse_args()
+    if (args.action == "autostart") != (args.autostart_action is not None):
+        parser.error("Use 'autostart {install,uninstall,status}' to manage the LaunchAgent.")
     try:
+        if args.action == "autostart":
+            autostart(args.autostart_action)
+            return
         active = status()
         if args.action == "supervise":
             serve(args.local)
@@ -355,10 +436,7 @@ def main():
                 raise RuntimeError(f"Active mode is {active['mode']}. Stop it before changing mode.")
             print(active["url"])
         elif args.action == "stop":
-            if active:
-                os.kill(active["pid"], signal.SIGTERM)
-                wait_until(lambda: status() is None, MODERATOR_TIMEOUT_SEC + 12,
-                           "Salon did not stop. See runtime/service.log.")
+            stop_supervisor(active)
             print("AI Salon stopped.")
         elif args.action == "status":
             if active:

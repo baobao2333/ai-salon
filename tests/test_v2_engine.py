@@ -1,18 +1,26 @@
+import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
+import hashlib
+import hmac
 import http.client
 import json
 import os
 from pathlib import Path
+import plistlib
+import signal
 import sqlite3
 import stat
+import sys
 import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote_plus, urlencode
 
 from admin_api import AdminServer
+from gateway import Gateway
 import runtime
 from salon_store import QUESTION, ROOM, TOPIC, SalonError, Store
 
@@ -453,6 +461,87 @@ class AdminTest(EngineFixture):
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_oauth_ttl_defaults_and_validation(self):
+        self.assertEqual(runtime.oauth_ttls({}), (604800, 7776000))
+        self.assertEqual(runtime.oauth_ttls({"SALON_TOKEN_TTL": "60", "SALON_REFRESH_TTL": "60"}), (60, 60))
+        self.assertEqual(runtime.oauth_ttls({"SALON_TOKEN_TTL": "604800", "SALON_REFRESH_TTL": "9000000"}),
+                         (604800, 9000000))
+        for key, values in (("SALON_TOKEN_TTL", ["59", "604801", "1.5", ""]),
+                            ("SALON_REFRESH_TTL", ["0", "59", "text", ""])):
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(RuntimeError, key):
+                    runtime.oauth_ttls({key: value})
+
+    def test_autostart_install_status_and_uninstall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plist = root / "LaunchAgents" / "test.plist"
+            work = root / "runtime"
+            domain = f"gui/{os.getuid()}"
+            label = "com.local.ai-salon"
+            active = {"pid": 12345}
+            loaded = False
+            commands = []
+
+            def stop(pid, sig):
+                nonlocal active
+                self.assertEqual((pid, sig), (12345, signal.SIGTERM))
+                self.assertTrue(plist.is_file())
+                self.assertFalse(commands)
+                active = None
+
+            def launchctl(command, **_options):
+                nonlocal loaded, active
+                binary, action, *args = command
+                self.assertEqual(binary, "/bin/launchctl")
+                commands.append(action)
+                if action == "print":
+                    self.assertEqual(args, [f"{domain}/{label}"])
+                    result = 0 if loaded else 1
+                else:
+                    self.assertEqual(args, [domain, str(plist)])
+                    if action == "bootout":
+                        result = 0 if loaded else 1
+                        loaded, active = False, None
+                    else:
+                        self.assertEqual(action, "bootstrap")
+                        self.assertTrue(plist.is_file())
+                        self.assertIsNone(active)
+                        loaded, active, result = True, {"pid": 23456}, 0
+                return runtime.subprocess.CompletedProcess(command, result)
+
+            with patch.dict(os.environ, {"SALON_LAUNCHD_PLIST": str(plist)}), \
+                    patch.multiple(runtime, ROOT=root, RUNTIME=work), \
+                    patch.object(runtime, "status", side_effect=lambda: active), \
+                    patch.object(runtime.os, "kill", side_effect=stop), \
+                    patch.object(runtime.subprocess, "run", side_effect=launchctl), \
+                    patch("builtins.print") as output:
+                for action, expected in (("install", True), ("status", True), ("uninstall", False),
+                                         ("uninstall", False), ("status", False)):
+                    with self.subTest(action=action), patch.object(sys, "argv", ["runtime.py", "autostart", action]), \
+                            patch.object(runtime.os, "umask"):
+                        runtime.main()
+                        self.assertEqual(json.loads(output.call_args.args[0]), {
+                            "label": label, "plist_path": str(plist), "installed": expected,
+                            "loaded": expected, "running": expected,
+                        })
+                        if action == "install":
+                            self.assertEqual(stat.S_IMODE(plist.stat().st_mode), 0o600)
+                            config = plistlib.loads(plist.read_bytes())
+                            path = config.pop("EnvironmentVariables")["PATH"].split(":")
+                            self.assertTrue({str(Path(sys.executable).parent), "/usr/local/bin", "/opt/homebrew/bin",
+                                             "/usr/bin", "/bin", "/usr/sbin", "/sbin"}.issubset(path))
+                            self.assertEqual(config, {
+                                "Label": label, "ProgramArguments": [sys.executable, str(Path(runtime.__file__).resolve()),
+                                                                     "supervise"],
+                                "WorkingDirectory": str(root), "RunAtLoad": True,
+                                "KeepAlive": {"SuccessfulExit": False}, "ThrottleInterval": 5,
+                                "StandardOutPath": str(work / "service.log"), "StandardErrorPath": str(work / "service.log"),
+                            })
+            self.assertFalse(plist.exists())
+            self.assertEqual(commands, ["bootout", "print", "bootstrap", "print", "print", "bootout", "print",
+                                        "bootout", "print", "print", "print"])
+
     def test_mcpx_home_is_relative_to_checkout_for_short_socket_address(self):
         root = Path("/checkout") / ("deep-" * 24)
         work = root / "runtime"
@@ -539,3 +628,250 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(raw_post({"Content-Type": "application/json", "Transfer-Encoding": "chunked"}, oversized)[0], 413)
             self.assertEqual(raw_post({"Content-Type": "application/json", "Transfer-Encoding": "chunked",
                                        "Content-Length": str(len(payload))}, chunked)[0], 400)
+
+
+class GatewayOAuthTest(unittest.TestCase):
+    issuer = "https://salon.example"
+    secret = b"test signing key"
+    token_ttl = 600
+    refresh_ttl = 120
+    clients = {"public": ("none", ""), "post": ("client_secret_post", "post secret"),
+               "basic+id:1": ("client_secret_basic", "basic :+ä")}
+    callback = "https://chatgpt.com/connector/oauth/test"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.runtime = Path(directory.name)
+        mcpx = self.runtime / "mcpx"
+        mcpx.mkdir()
+        entries = [{"ClientID": client_id, "TokenEndpointAuthMethod": method, "RedirectURIs": [self.callback],
+                    "SecretDigest": self.digest(secret)} for client_id, (method, secret) in self.clients.items()]
+        entries.append({"ClientID": "disallowed", "TokenEndpointAuthMethod": "none",
+                        "RedirectURIs": ["https://example.com/"]})
+        (mcpx / "oauth-clients.json").write_text(json.dumps({"clients": entries}))
+        self.refresh_path = mcpx / "oauth-refresh.json"
+        self.now = 1000
+        clock = patch("gateway.time", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    @staticmethod
+    def digest(value):
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    @contextmanager
+    def gateway(self):
+        with Gateway(("127.0.0.1", 0), None, self.runtime) as self.server:
+            self.server.configure(self.issuer, 1, None, token_secret=self.secret,
+                                  token_ttl=self.token_ttl, refresh_ttl=self.refresh_ttl)
+            with patch.object(self.server, "upstream"):
+                worker = Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                worker.start()
+                try:
+                    yield self.server.upstream
+                finally:
+                    self.server.shutdown()
+                    worker.join()
+
+    def request(self, endpoint, body, headers):
+        with closing(http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)) as conn:
+            conn.request("POST", "/mcp/oauth/" + endpoint, body, headers)
+            response = conn.getresponse()
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
+
+    def token(self, fields, auth=None):
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        if auth is not None:
+            headers["Authorization"] = auth
+        return self.request("token", urlencode(fields), headers)
+
+    def client_auth(self, client_id):
+        method, secret = self.clients[client_id]
+        if method == "client_secret_basic":
+            pair = f"{quote_plus(client_id)}:{quote_plus(secret)}"
+            return {}, "bAsIc " + base64.b64encode(pair.encode()).decode()
+        return {"client_id": client_id, **({"client_secret": secret} if secret else {})}, None
+
+    def claims(self, client_id):
+        return {"sub": client_id, "client_id": client_id, "iss": self.issuer, "aud": self.issuer + "/mcp",
+                "scope": "mcp read", "iat": self.now, "exp": self.now + self.token_ttl}
+
+    def signature(self, message, secret):
+        return base64.urlsafe_b64encode(hmac.new(secret, message, hashlib.sha256).digest()).rstrip(b"=")
+
+    def jwt(self, claims, *, secret=None, alg="HS256"):
+        message = b".".join(base64.urlsafe_b64encode(json.dumps(part).encode()).rstrip(b"=")
+                            for part in ({"alg": alg, "typ": "JWT"}, claims))
+        return b".".join((message, self.signature(message, secret or self.secret))).decode()
+
+    def set_upstream(self, status, value):
+        self.server.upstream.return_value = status, {"Content-Type": "application/json"}, json.dumps(value).encode()
+
+    def authorize(self, client_id):
+        self.set_upstream(200, {"access_token": self.jwt(self.claims(client_id)), "refresh_token": "upstream-token"})
+        fields, auth = self.client_auth(client_id)
+        status, value = self.token({"grant_type": "authorization_code", "code": "code", **fields}, auth)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(value["refresh_token"], "upstream-token")
+        return value["refresh_token"]
+
+    def refresh(self, client_id, refresh_token, **params):
+        fields, auth = self.client_auth(client_id)
+        return self.token({"grant_type": "refresh_token", "refresh_token": refresh_token, **fields, **params}, auth)
+
+    def grants(self):
+        return json.loads(self.refresh_path.read_text())
+
+    def assert_access_token(self, token, client_id, scope):
+        header, payload, signature = token.encode().split(b".")
+        self.assertEqual(signature, self.signature(b".".join((header, payload)), self.secret))
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(header + b"==")), {"alg": "HS256", "typ": "JWT"})
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(payload + b"==")),
+                         {**self.claims(client_id), "scope": scope})
+
+    def test_dcr_advertises_refresh_only_once(self):
+        with self.gateway():
+            for grants in (["authorization_code"], ["authorization_code", "refresh_token"]):
+                self.set_upstream(201, {"grant_types": grants, "client_id": "public"})
+                status, value = self.request("register", json.dumps({"redirect_uris": [self.callback]}),
+                                             {"Content-Type": "application/json"})
+                self.assertEqual((status, value), (201, {"client_id": "public", "grant_types": [
+                    "authorization_code", "refresh_token",
+                ]}))
+
+    def test_initial_issuance_persists_hashed_grants_for_restart(self):
+        with self.gateway() as upstream:
+            tokens = {client_id: self.authorize(client_id) for client_id in self.clients}
+            self.assertEqual(upstream.call_count, 3)
+            disk = self.refresh_path.read_text()
+            self.assertEqual(stat.S_IMODE(self.refresh_path.stat().st_mode), 0o600)
+            self.assertEqual(set(json.loads(disk)), {self.digest(token) for token in tokens.values()})
+            for client_id, token in tokens.items():
+                self.assertFalse(token in disk or "upstream-token" in disk, "Plaintext refresh token on disk")
+                self.assertEqual(self.grants()[self.digest(token)]["client_id"], client_id)
+        with self.gateway() as upstream:
+            self.now += 110
+            for client_id, token in tokens.items():
+                status, value = self.refresh(client_id, token, resource=self.issuer + "/mcp")
+                self.assertEqual(status, 200)
+                self.assertEqual((value["token_type"], value["expires_in"], value["scope"]), ("Bearer", 600, "mcp read"))
+                self.assert_access_token(value["access_token"], client_id, "mcp read")
+                self.assertNotEqual(value["refresh_token"], token)
+                self.assertEqual(self.grants()[self.digest(value["refresh_token"])]["expires_at"], self.now + 120)
+            upstream.assert_not_called()
+
+    def test_initial_issuance_requires_valid_upstream_grant(self):
+        claims = self.claims("public")
+        invalid = [self.jwt(claims, secret=b"wrong key"), self.jwt(claims, alg="none"), "malformed"]
+        for fields in ({"sub": "post"}, {"client_id": "post"}, {"iss": "https://other.example"},
+                       {"aud": "https://other.example/mcp"}, {"exp": self.now}):
+            invalid.append(self.jwt({**claims, **fields}))
+        with self.gateway():
+            for access in invalid:
+                value = {"refresh_token": "upstream-token", "access_token": access}
+                self.set_upstream(200, value)
+                self.assertEqual(self.token({"grant_type": "authorization_code", "client_id": "public"}), (200, value))
+                self.assertFalse(self.refresh_path.exists())
+
+    def test_strict_client_auth_and_grant_binding(self):
+        with self.gateway() as upstream:
+            public = self.authorize("public")
+            post = self.authorize("post")
+            self.authorize("basic+id:1")
+            upstream.reset_mock()
+            _, basic = self.client_auth("basic+id:1")
+            base = {"grant_type": "refresh_token", "refresh_token": post}
+            cases = [
+                ({**base, "client_id": "post"}, None, 401, "invalid_client"),
+                ({**base, "client_id": "post", "client_secret": "wrong"}, None, 401, "invalid_client"),
+                ({**base, "client_secret": ""}, basic, 401, "invalid_client"),
+                ({**base, "client_id": "post", "client_secret": self.clients["post"][1]}, basic, 401, "invalid_client"),
+                ({**base, "client_id": "public"}, basic, 401, "invalid_client"),
+                ({**base, "client_id": "basic+id:1", "client_secret": self.clients["basic+id:1"][1]}, None, 401, "invalid_client"),
+                ({**base, "client_id": "public"}, "Basic %%%", 401, "invalid_client"),
+                ({**base, "client_id": "public"}, "Basic cHVibGlj", 401, "invalid_client"),
+                ({**base, "client_id": "public", "client_secret": "bad"}, None, 401, "invalid_client"),
+                ({**base, "client_id": "unknown"}, None, 401, "invalid_client"),
+                ({**base, "client_id": "disallowed"}, None, 401, "invalid_client"),
+                ({**base, "client_id": "public"}, None, 400, "invalid_grant"),
+                ({**base, "client_id": "public", "refresh_token": "unknown"}, None, 400, "invalid_grant"),
+                ({**base, "client_id": "public", "refresh_token": ""}, None, 400, "invalid_request"),
+                ([*base.items(), ("client_id", "post"), ("refresh_token", "")], None, 400, "invalid_request"),
+                ({"grant_type": "authorization_code", "client_id": "post"}, basic, 401, "invalid_client"),
+                ([("grant_type", "authorization_code"), ("client_id", "public"), ("code", "x"), ("code", "")],
+                 None, 400, "invalid_request"),
+            ]
+            for fields, auth, status, error in cases:
+                self.assertEqual(self.token(fields, auth), (status, {"error": error}))
+            self.assertEqual(self.refresh("public", public, resource=""), (400, {"error": "invalid_grant"}))
+            self.assertEqual(self.refresh("public", public, resource=self.issuer + "/extra"), (400, {"error": "invalid_grant"}))
+            for scope in ("", "mcp write", "mcp  read"):
+                self.assertEqual(self.refresh("public", public, scope=scope), (400, {"error": "invalid_scope"}))
+            self.assertTrue(all(grant["rotated_at"] is None for grant in self.grants().values()))
+            upstream.assert_not_called()
+
+    def test_rotation_concurrent_grace_and_replay_revocation(self):
+        with self.gateway():
+            original, unrelated = self.authorize("public"), self.authorize("post")
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                results = list(workers.map(lambda _: self.refresh("public", original, scope="read"), range(2)))
+            self.assertEqual(results[0], results[1])
+            status, value = results[0]
+            self.assertEqual((status, value["scope"]), (200, "read"))
+            self.assert_access_token(value["access_token"], "public", "read")
+            successor = value["refresh_token"]
+            grants = self.grants()
+            self.assertEqual(len(grants), 3)
+            self.assertEqual(grants[self.digest(original)]["replaced_by"], self.digest(successor))
+            self.assertEqual(grants[self.digest(original)]["rotated_at"], self.now)
+            self.assertEqual(grants[self.digest(successor)]["scope"], "mcp read")
+            self.now += 30
+            status, retry = self.refresh("public", original)
+            self.assertEqual((status, retry["refresh_token"]), (200, successor))
+            self.assert_access_token(retry["access_token"], "public", "mcp read")
+            self.assertEqual(self.grants(), grants)
+            self.now += 1
+            self.assertEqual(self.refresh("public", original), (400, {"error": "invalid_grant"}))
+            self.assertEqual(set(self.grants()), {self.digest(unrelated)})
+            self.assertEqual(self.refresh("public", successor), (400, {"error": "invalid_grant"}))
+            self.assertEqual(self.refresh("post", unrelated)[0], 200)
+
+    def test_restart_mid_grace_does_not_revoke_successor(self):
+        with self.gateway():
+            original = self.authorize("public")
+            status, value = self.refresh("public", original)
+            self.assertEqual(status, 200)
+        with self.gateway():
+            self.assertEqual(self.refresh("public", original), (400, {"error": "invalid_grant"}))
+            self.assertEqual(self.refresh("public", value["refresh_token"])[0], 200)
+
+    def test_already_rotated_successor_is_not_returned_in_grace(self):
+        with self.gateway():
+            original = self.authorize("public")
+            first = self.refresh("public", original)[1]["refresh_token"]
+            second = self.refresh("public", first)[1]["refresh_token"]
+            self.assertEqual(self.refresh("public", original), (400, {"error": "invalid_grant"}))
+            self.assertEqual(self.refresh("public", first)[1]["refresh_token"], second)
+
+    def test_expired_family_is_pruned_on_rotation(self):
+        with self.gateway():
+            expired = self.authorize("public")
+            self.now += 1
+            active = self.authorize("post")
+            self.now += 119
+            self.assertEqual(self.refresh("public", expired), (400, {"error": "invalid_grant"}))
+            self.assertEqual(self.refresh("post", active)[0], 200)
+            self.assertNotIn(self.digest(expired), self.grants())
+
+    def test_atomic_write_failure_does_not_rotate_token(self):
+        with self.gateway():
+            original = self.authorize("public")
+            grants = self.grants()
+            with patch("gateway.os.replace", side_effect=OSError("disk unavailable")):
+                with self.assertLogs("salon", level="WARNING"):
+                    self.assertEqual(self.refresh("public", original), (502, None))
+            self.assertEqual(self.grants(), grants)
+            self.assertEqual(self.refresh("public", original)[0], 200)

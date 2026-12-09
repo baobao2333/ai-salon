@@ -67,6 +67,7 @@ def authorize(callback, client_name, auth_method):
         "redirect_uris": [callback], "token_endpoint_auth_method": auth_method, "client_name": client_name,
     })
     assert status == 201, (client_name, "registration", status)
+    assert "refresh_token" in result["grant_types"]
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     params = {
@@ -96,7 +97,16 @@ def authorize(callback, client_name, auth_method):
         **client_auth,
     }, form=True)
     assert status == 200, (client_name, "token", status)
-    return result["access_token"]
+    assert rpc("tools/list", token=result["access_token"])[0] == 200
+    refresh_token = result["refresh_token"]
+    status, _, refreshed = send("/mcp/oauth/token", {
+        "grant_type": "refresh_token", "client_id": params["client_id"], "refresh_token": refresh_token,
+        "resource": TARGET["url"], **client_auth,
+    }, form=True)
+    assert status == 200, (client_name, "refresh", status)
+    assert refreshed["expires_in"] == result["expires_in"]
+    assert refreshed["refresh_token"] and refreshed["refresh_token"] != refresh_token
+    return refreshed["access_token"]
 
 
 audit_path = ROOT / "runtime" / "audit-local.jsonl"
@@ -158,7 +168,7 @@ for platform, callback, auth_method in (
     ):
         status, result = rpc("tools/call", {"name": name, "arguments": args}, token)
         assert status == 200 and result["result"].get("isError") is True, (platform, "tool refusal", name)
-    print(f"{platform}: OAuth PKCE, MCP initialize, tool inventory, marker read, room and write isolation PASS")
+    print(f"{platform}: OAuth PKCE and refresh, MCP initialize, tool inventory, marker read, room and write isolation PASS")
 assert len(set(markers)) == 1
 print("Both clients read the same P0 marker.")
 
